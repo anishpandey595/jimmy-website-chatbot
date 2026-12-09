@@ -1,0 +1,162 @@
+export type Role = 'user' | 'assistant';
+
+export type ProviderId = 'gemini' | 'groq' | 'nvidia' | 'grok' | 'kaggle' | 'openrouter' | 'custom';
+
+export type CapabilityBadge = 'Vision' | 'Reasoning' | 'Fast' | 'Audio' | 'PDF' | 'Code';
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export interface Attachment {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
+  dataUrl: string;
+  textContent?: string;
+}
+
+export interface Message {
+  id: string;
+  role: Role;
+  content: string;
+  reasoning?: string;
+  attachments?: Attachment[];
+  createdAt: number;
+  isError?: boolean;
+  modelId?: string;
+}
+
+export type FolderColor = 'blue' | 'purple' | 'emerald' | 'amber' | 'rose' | 'slate';
+export type FolderIcon = 'folder' | 'code' | 'book' | 'sparkles' | 'user' | 'briefcase';
+
+export interface Folder {
+  id: string;
+  name: string;
+  color: FolderColor;
+  icon: FolderIcon;
+  collapsed?: boolean;
+  createdAt: number;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  folderId: string | null;
+  messages: Message[];
+  createdAt: number;
+  updatedAt: number;
+  pinned?: boolean;
+}
+
+export interface ModelDefinition {
+  id: string;
+  name: string;
+  provider: ProviderId;
+  badges: CapabilityBadge[];
+  enabled: boolean;
+  source?: 'admin' | 'byok';
+}
+
+export interface UserProfile {
+  mode: 'guest' | 'google';
+  name: string;
+  email?: string;
+  picture?: string;
+}
+
+export interface WorkerMeResponse {
+  email: string;
+  name: string;
+  picture?: string;
+  role: 'admin' | 'user';
+  approved: boolean;
+  dailyLimit: number;
+  usedToday: number;
+  models: ModelDefinition[];
+  defaultModelId: string;
+  globalSystemPrompt: string;
+}
+
+export interface ApprovedUserRule {
+  email: string;
+  allowedModels: string[];
+  dailyLimit: number;
+  note?: string;
+}
+
+export interface WorkerAdminConfigResponse {
+  defaultModelId: string;
+  globalSystemPrompt: string;
+  kaggleBaseUrl: string;
+  kaggleKeyConfigured: boolean;
+  providers: {
+    gemini: { configured: boolean; last4: string };
+    groq: { configured: boolean; last4: string };
+    nvidia: { configured: boolean; last4: string };
+    grok: { configured: boolean; last4: string };
+  };
+  models: ModelDefinition[];
+  approvedUsers: ApprovedUserRule[];
+}
+
+export interface ByokSettings {
+  useByokMode: boolean;
+  selectedModelId: string;
+  sendOnEnter: boolean;
+  autoSpeak: boolean;
+  customSystemPrompt: string;
+  keys: {
+    gemini: string;
+    groq: string;
+    nvidia: string;
+    grok: string;
+    openrouter: string;
+  };
+  kaggleTunnelUrl: string;
+  kaggleTunnelApiKey: string;
+  kaggleModels: ModelDefinition[];
+}
+
+export const DEFAULT_BYOK_MODELS: ModelDefinition[] = [
+  { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash (BYOK)', provider: 'gemini', badges: ['Fast', 'Vision', 'Audio', 'PDF'], enabled: true, source: 'byok' },
+  { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro (BYOK)', provider: 'gemini', badges: ['Reasoning', 'Vision', 'Audio', 'PDF'], enabled: true, source: 'byok' },
+  { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B (BYOK)', provider: 'groq', badges: ['Fast', 'Code'], enabled: true, source: 'byok' },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra (BYOK)', provider: 'nvidia', badges: ['Reasoning', 'Code'], enabled: true, source: 'byok' },
+  { id: 'deepseek-ai/deepseek-r1', name: 'DeepSeek R1 (BYOK)', provider: 'nvidia', badges: ['Reasoning', 'Code'], enabled: true, source: 'byok' },
+  { id: 'grok-3-mini', name: 'Grok 3 Mini (BYOK)', provider: 'grok', badges: ['Fast', 'Reasoning'], enabled: true, source: 'byok' },
+  { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet (OpenRouter)', provider: 'openrouter', badges: ['Code', 'Reasoning'], enabled: true, source: 'byok' },
+];
+
+export const DEFAULT_BYOK_SETTINGS: ByokSettings = {
+  useByokMode: false,
+  selectedModelId: 'gemini-2.5-flash',
+  sendOnEnter: true,
+  autoSpeak: false,
+  customSystemPrompt:
+    'You are Jimmy, a helpful, accurate, and concise AI assistant. Use clean Markdown, LaTeX math ($...$ / $$...$$), and fenced code blocks when helpful.',
+  keys: {
+    gemini: '',
+    groq: '',
+    nvidia: '',
+    grok: '',
+    openrouter: '',
+  },
+  kaggleTunnelUrl: '',
+  kaggleTunnelApiKey: 'ollama',
+  kaggleModels: [],
+};
+
+export interface DriveBackupPayload {
+  version: number;
+  exportedAt: number;
+  chats: ChatSession[];
+  folders: Folder[];
+  byokSettings: ByokSettings;
+}
+
+export const GOOGLE_CLIENT_ID = (
+  import.meta.env.VITE_GOOGLE_CLIENT_ID ||
+  '908812051835-uc2helbt56acds298f91dn7gvc9tok5j.apps.googleusercontent.com'
+).trim();
+
+export const WORKER_URL = (import.meta.env.VITE_WORKER_URL || '').trim().replace(/\/+$/, '');

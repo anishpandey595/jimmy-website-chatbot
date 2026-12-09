@@ -1,0 +1,281 @@
+import {
+  WORKER_URL,
+  type ByokSettings,
+  type Message,
+  type ModelDefinition,
+} from '../types';
+
+export interface StreamCallbacks {
+  onChunk: (content: string, reasoning?: string) => void;
+  onDone: (content: string, reasoning?: string) => void;
+  onError: (error: Error) => void;
+}
+
+function buildGeminiContents(history: Message[]) {
+  return history.map((msg) => {
+    const parts: Array<Record<string, unknown>> = [];
+    if (msg.content) parts.push({ text: msg.content });
+    for (const att of msg.attachments || []) {
+      const isNativeMedia =
+        att.type.startsWith('image/') ||
+        att.type.startsWith('audio/') ||
+        att.type === 'application/pdf';
+      if (isNativeMedia && att.dataUrl.includes(',')) {
+        const base64 = att.dataUrl.split(',')[1];
+        if (base64) parts.push({ inlineData: { mimeType: att.type, data: base64 } });
+      } else if (att.textContent) {
+        parts.push({ text: `\n\n[Attached File: ${att.name}]\n\`\`\`\n${att.textContent}\n\`\`\`` });
+      }
+    }
+    return { role: msg.role === 'assistant' ? 'model' : 'user', parts };
+  });
+}
+
+function buildOpenAIMessages(history: Message[], systemPrompt: string) {
+  const messages: Array<Record<string, unknown>> = [];
+  if (systemPrompt.trim()) {
+    messages.push({ role: 'system', content: systemPrompt.trim() });
+  }
+  for (const msg of history) {
+    const hasImages = msg.attachments?.some((a) => a.type.startsWith('image/'));
+    if (hasImages && msg.role === 'user') {
+      const contentParts: Array<Record<string, unknown>> = [];
+      let text = msg.content || '';
+      for (const att of msg.attachments || []) {
+        if (att.type.startsWith('image/') && att.dataUrl) {
+          contentParts.push({ type: 'image_url', image_url: { url: att.dataUrl } });
+        } else if (att.textContent) {
+          text += `\n\n[Attached File: ${att.name}]\n\`\`\`\n${att.textContent}\n\`\`\``;
+        }
+      }
+      if (text) contentParts.unshift({ type: 'text', text });
+      messages.push({ role: 'user', content: contentParts });
+    } else {
+      let text = msg.content || '';
+      for (const att of msg.attachments || []) {
+        if (att.textContent) {
+          text += `\n\n[Attached File: ${att.name}]\n\`\`\`\n${att.textContent}\n\`\`\``;
+        }
+      }
+      messages.push({ role: msg.role, content: text });
+    }
+  }
+  return messages;
+}
+
+async function consumeSSE(
+  res: Response,
+  isGemini: boolean,
+  callbacks: StreamCallbacks
+) {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('Streaming is not supported in this browser.');
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let reasoning = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const jsonStr = trimmed.slice(5).trim();
+      if (!jsonStr || jsonStr === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(jsonStr);
+        if (isGemini) {
+          const text = parsed?.candidates?.[0]?.content?.parts
+            ?.map((p: { text?: string }) => p.text || '')
+            .join('');
+          if (text) {
+            content += text;
+            callbacks.onChunk(content, reasoning || undefined);
+          }
+        } else {
+          const delta = parsed?.choices?.[0]?.delta;
+          if (typeof delta?.reasoning_content === 'string') {
+            reasoning += delta.reasoning_content;
+            callbacks.onChunk(content, reasoning);
+          }
+          if (typeof delta?.content === 'string') {
+            content += delta.content;
+            callbacks.onChunk(content, reasoning || undefined);
+          }
+        }
+      } catch {
+        // Ignore partial SSE chunks
+      }
+    }
+  }
+
+  callbacks.onDone(content || '(No response returned)', reasoning || undefined);
+}
+
+export async function streamChatResponse(
+  model: ModelDefinition,
+  history: Message[],
+  googleToken: string | null,
+  globalSystemPrompt: string,
+  byok: ByokSettings,
+  signal: AbortSignal,
+  callbacks: StreamCallbacks
+): Promise<void> {
+  try {
+    // 1. Admin-hosted model via Cloudflare Worker Proxy
+    if (model.source !== 'byok') {
+      if (!WORKER_URL) {
+        throw new Error('Worker URL is not configured. Switch to My API Keys (BYOK) mode.');
+      }
+      if (!googleToken) {
+        throw new Error('Please Sign in with Google to use Jimmy AI hosted models.');
+      }
+
+      const isGemini = model.provider === 'gemini';
+      const res = await fetch(`${WORKER_URL}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${googleToken}`,
+        },
+        body: JSON.stringify(
+          isGemini
+            ? {
+                modelId: model.id,
+                systemPrompt: globalSystemPrompt,
+                geminiContents: buildGeminiContents(history),
+              }
+            : {
+                modelId: model.id,
+                messages: buildOpenAIMessages(history, globalSystemPrompt),
+              }
+        ),
+        signal,
+      });
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error((err as { error?: string }).error || `Worker error (${res.status})`);
+      }
+
+      await consumeSSE(res, isGemini, callbacks);
+      return;
+    }
+
+    // 2. Direct Browser BYOK / Personal Kaggle Tunnel Streaming
+    const sysPrompt = byok.customSystemPrompt || globalSystemPrompt;
+
+    if (model.provider === 'gemini') {
+      const apiKey = byok.keys.gemini.trim();
+      if (!apiKey) throw new Error('Enter your personal Gemini API key in "My API Keys (BYOK)".');
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model.id
+      )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+      const body: Record<string, unknown> = { contents: buildGeminiContents(history) };
+      if (sysPrompt.trim()) body.systemInstruction = { parts: [{ text: sysPrompt.trim() }] };
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Gemini error (${res.status}): ${errText.slice(0, 200)}`);
+      }
+      await consumeSSE(res, true, callbacks);
+      return;
+    }
+
+    let baseUrl = '';
+    let apiKey = '';
+    const extraHeaders: Record<string, string> = {};
+
+    if (model.provider === 'groq') {
+      baseUrl = 'https://api.groq.com/openai/v1';
+      apiKey = byok.keys.groq.trim();
+    } else if (model.provider === 'nvidia') {
+      baseUrl = 'https://integrate.api.nvidia.com/v1';
+      apiKey = byok.keys.nvidia.trim();
+    } else if (model.provider === 'grok') {
+      baseUrl = 'https://api.x.ai/v1';
+      apiKey = byok.keys.grok.trim();
+    } else if (model.provider === 'openrouter') {
+      baseUrl = 'https://openrouter.ai/api/v1';
+      apiKey = byok.keys.openrouter.trim();
+    } else if (model.provider === 'kaggle') {
+      baseUrl = byok.kaggleTunnelUrl.trim().replace(/\/+$/, '');
+      apiKey = byok.kaggleTunnelApiKey.trim() || 'ollama';
+      extraHeaders['ngrok-skip-browser-warning'] = 'true';
+    }
+
+    if (!baseUrl) throw new Error(`Missing Base URL for ${model.provider}.`);
+    if (!apiKey && model.provider !== 'kaggle') {
+      throw new Error(`Enter your personal ${model.provider.toUpperCase()} API key in BYOK Settings.`);
+    }
+
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        ...extraHeaders,
+      },
+      body: JSON.stringify({
+        model: model.id,
+        messages: buildOpenAIMessages(history, sysPrompt),
+        stream: true,
+      }),
+      signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`${model.provider} error (${res.status}): ${errText.slice(0, 200)}`);
+    }
+
+    await consumeSSE(res, false, callbacks);
+  } catch (err) {
+    if (signal.aborted) return;
+    callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+export async function fetchByokKaggleModels(
+  tunnelUrl: string,
+  apiKey = 'ollama'
+): Promise<ModelDefinition[]> {
+  const clean = tunnelUrl.trim().replace(/\/+$/, '');
+  if (!clean.startsWith('https://')) {
+    throw new Error('Tunnel URL must start with https://');
+  }
+  const res = await fetch(`${clean}/models`, {
+    headers: {
+      Authorization: `Bearer ${apiKey.trim() || 'ollama'}`,
+      'ngrok-skip-browser-warning': 'true',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Tunnel returned HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as { data?: Array<{ id: string }> };
+  return (data.data || [])
+    .map((m) => m.id)
+    .filter(Boolean)
+    .map((id) => ({
+      id,
+      name: `${id} (Kaggle)`,
+      provider: 'kaggle' as const,
+      badges: ['Code', 'Reasoning'] as const,
+      enabled: true,
+      source: 'byok' as const,
+    }))
+    .map((m) => ({ ...m, badges: [...m.badges] }));
+}
