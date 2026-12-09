@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import { Cloud, Eye, EyeOff, KeyRound, RefreshCw, Server, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, Cloud, Eye, EyeOff, HelpCircle, KeyRound, RefreshCw, Save, Server, Trash2, X } from 'lucide-react';
 import { fetchByokKaggleModels } from '../services/ai';
 import type { ByokSettings, ThemeMode } from '../types';
+import { KaggleGuideModal } from './KaggleGuideModal';
 
 interface ByokSettingsModalProps {
   isOpen: boolean;
@@ -32,23 +33,55 @@ export function ByokSettingsModal({
   const [confirmClear, setConfirmClear] = useState(false);
   const [kaggleStatus, setKaggleStatus] = useState('');
   const [fetchingKaggle, setFetchingKaggle] = useState(false);
+  const [showKaggleGuide, setShowKaggleGuide] = useState(false);
+  const [draft, setDraft] = useState<ByokSettings>(settings);
+  const [savedBadge, setSavedBadge] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setDraft(settings);
+      setSavedBadge(false);
+    }
+  }, [isOpen, settings]);
 
   if (!isOpen) return null;
+
+  const handleSaveAndApply = () => {
+    const trimmedKeys = {
+      gemini: draft.keys.gemini.trim(),
+      groq: draft.keys.groq.trim(),
+      nvidia: draft.keys.nvidia.trim(),
+      grok: draft.keys.grok.trim(),
+      openrouter: draft.keys.openrouter.trim(),
+    };
+    const next: ByokSettings = {
+      ...draft,
+      keys: trimmedKeys,
+      kaggleTunnelUrl: draft.kaggleTunnelUrl.trim(),
+      kaggleTunnelApiKey: draft.kaggleTunnelApiKey.trim(),
+    };
+    setDraft(next);
+    onUpdateSettings(next);
+    setSavedBadge(true);
+    setTimeout(() => setSavedBadge(false), 3000);
+  };
 
   const handleFetchKaggle = async () => {
     setFetchingKaggle(true);
     setKaggleStatus('');
     try {
       const models = await fetchByokKaggleModels(
-        settings.kaggleTunnelUrl,
-        settings.kaggleTunnelApiKey
+        draft.kaggleTunnelUrl,
+        draft.kaggleTunnelApiKey
       );
-      onUpdateSettings({
-        ...settings,
+      const next: ByokSettings = {
+        ...draft,
         useByokMode: true,
         kaggleModels: models,
-        selectedModelId: models[0]?.id || settings.selectedModelId,
-      });
+        selectedModelId: models[0]?.id || draft.selectedModelId,
+      };
+      setDraft(next);
+      onUpdateSettings(next);
       setKaggleStatus(`Loaded ${models.length} model(s) from your tunnel!`);
     } catch (err) {
       setKaggleStatus(err instanceof Error ? err.message : 'Failed to fetch /v1/models');
@@ -85,8 +118,12 @@ export function ByokSettingsModal({
               </div>
               <input
                 type="checkbox"
-                checked={settings.useByokMode}
-                onChange={(e) => onUpdateSettings({ ...settings, useByokMode: e.target.checked })}
+                checked={draft.useByokMode}
+                onChange={(e) => {
+                  const next = { ...draft, useByokMode: e.target.checked };
+                  setDraft(next);
+                  onUpdateSettings(next);
+                }}
                 className="h-4 w-4 accent-[#0B57D0] dark:accent-[#A8C7FA]"
               />
             </label>
@@ -111,40 +148,64 @@ export function ByokSettingsModal({
 
             {(
               [
-                { k: 'gemini', placeholder: 'Google Gemini API Key (AIza...)' },
-                { k: 'groq', placeholder: 'Groq API Key (gsk_...)' },
-                { k: 'nvidia', placeholder: 'NVIDIA NIM API Key (nvapi-...)' },
-                { k: 'grok', placeholder: 'xAI Grok API Key (xai-...)' },
-                { k: 'openrouter', placeholder: 'OpenRouter API Key (sk-or-...)' },
+                { k: 'gemini', label: 'Google Gemini', placeholder: 'AIza...' },
+                { k: 'groq', label: 'Groq', placeholder: 'gsk_...' },
+                { k: 'nvidia', label: 'NVIDIA NIM', placeholder: 'nvapi-...' },
+                { k: 'grok', label: 'xAI Grok', placeholder: 'xai-...' },
+                { k: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...' },
               ] as const
             ).map((item) => (
-              <input
-                key={item.k}
-                type={showKeys ? 'text' : 'password'}
-                value={settings.keys[item.k]}
-                onChange={(e) =>
-                  onUpdateSettings({
-                    ...settings,
-                    keys: { ...settings.keys, [item.k]: e.target.value },
-                  })
-                }
-                placeholder={item.placeholder}
-                className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
-              />
+              <div key={item.k} className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor={`byok-key-${item.k}`}
+                    className="text-xs font-medium text-[#444746] dark:text-[#C4C7C5]"
+                  >
+                    {item.label}
+                  </label>
+                  {draft.keys[item.k].trim() && (
+                    <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      Configured
+                    </span>
+                  )}
+                </div>
+                <input
+                  id={`byok-key-${item.k}`}
+                  type={showKeys ? 'text' : 'password'}
+                  value={draft.keys[item.k]}
+                  onChange={(e) => {
+                    setSavedBadge(false);
+                    setDraft({
+                      ...draft,
+                      keys: { ...draft.keys, [item.k]: e.target.value },
+                    });
+                  }}
+                  placeholder={item.placeholder}
+                  className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none focus:border-[#0B57D0] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:focus:border-[#A8C7FA] sm:text-xs"
+                />
+              </div>
             ))}
           </div>
 
           {/* Personal Kaggle Dual-T4 Uncensored Tunnel */}
           <div className="space-y-2.5 rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-4 dark:border-[#3C4043] dark:bg-[#131314]">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-medium">
                 <Server className="h-4 w-4 text-purple-500 dark:text-[#C58AF9]" />
                 <span>Personal Kaggle / Ollama Tunnel</span>
+                <button
+                  type="button"
+                  onClick={() => setShowKaggleGuide(true)}
+                  className="inline-flex items-center gap-1 rounded-full border border-[#E3E3E3] bg-white px-2 py-0.5 text-[11px] font-medium text-[#0B57D0] hover:bg-[#E8F0FE] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#A8C7FA] dark:hover:bg-[#282A2C]"
+                >
+                  <HelpCircle className="h-3 w-3" />
+                  <span>How to run on Kaggle (?)</span>
+                </button>
               </div>
               <button
                 type="button"
                 onClick={() => void handleFetchKaggle()}
-                disabled={fetchingKaggle || !settings.kaggleTunnelUrl.trim()}
+                disabled={fetchingKaggle || !draft.kaggleTunnelUrl.trim()}
                 className="inline-flex items-center gap-1 rounded-full bg-[#E8F0FE] px-3 py-1 text-xs font-medium text-[#0B57D0] disabled:opacity-50 dark:bg-[#282A2C] dark:text-[#A8C7FA]"
               >
                 <RefreshCw className={`h-3 w-3 ${fetchingKaggle ? 'animate-spin' : ''}`} />
@@ -153,17 +214,21 @@ export function ByokSettingsModal({
             </div>
             <input
               type="url"
-              value={settings.kaggleTunnelUrl}
-              onChange={(e) => onUpdateSettings({ ...settings, kaggleTunnelUrl: e.target.value })}
+              value={draft.kaggleTunnelUrl}
+              onChange={(e) => {
+                setSavedBadge(false);
+                setDraft({ ...draft, kaggleTunnelUrl: e.target.value });
+              }}
               placeholder="https://....trycloudflare.com/v1 or https://....ngrok-free.app/v1"
               className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
             />
             <input
               type={showKeys ? 'text' : 'password'}
-              value={settings.kaggleTunnelApiKey}
-              onChange={(e) =>
-                onUpdateSettings({ ...settings, kaggleTunnelApiKey: e.target.value })
-              }
+              value={draft.kaggleTunnelApiKey}
+              onChange={(e) => {
+                setSavedBadge(false);
+                setDraft({ ...draft, kaggleTunnelApiKey: e.target.value });
+              }}
               placeholder="Bearer token (default: ollama)"
               className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
             />
@@ -179,10 +244,11 @@ export function ByokSettingsModal({
             </label>
             <textarea
               rows={2}
-              value={settings.customSystemPrompt}
-              onChange={(e) =>
-                onUpdateSettings({ ...settings, customSystemPrompt: e.target.value })
-              }
+              value={draft.customSystemPrompt}
+              onChange={(e) => {
+                setSavedBadge(false);
+                setDraft({ ...draft, customSystemPrompt: e.target.value });
+              }}
               className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-3 py-2 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
             />
           </div>
@@ -235,8 +301,12 @@ export function ByokSettingsModal({
               <span>Send on Enter (Desktop)</span>
               <input
                 type="checkbox"
-                checked={settings.sendOnEnter}
-                onChange={(e) => onUpdateSettings({ ...settings, sendOnEnter: e.target.checked })}
+                checked={draft.sendOnEnter}
+                onChange={(e) => {
+                  const next = { ...draft, sendOnEnter: e.target.checked };
+                  setDraft(next);
+                  onUpdateSettings(next);
+                }}
                 className="h-4 w-4 accent-[#0B57D0] dark:accent-[#A8C7FA]"
               />
             </label>
@@ -244,15 +314,19 @@ export function ByokSettingsModal({
               <span>Auto-read Jimmy&apos;s replies aloud</span>
               <input
                 type="checkbox"
-                checked={settings.autoSpeak}
-                onChange={(e) => onUpdateSettings({ ...settings, autoSpeak: e.target.checked })}
+                checked={draft.autoSpeak}
+                onChange={(e) => {
+                  const next = { ...draft, autoSpeak: e.target.checked };
+                  setDraft(next);
+                  onUpdateSettings(next);
+                }}
                 className="h-4 w-4 accent-[#0B57D0] dark:accent-[#A8C7FA]"
               />
             </label>
           </div>
 
-          {/* Clear Local Data */}
-          <div className="flex items-center justify-between border-t border-[#E3E3E3] pt-4 dark:border-[#3C4043]">
+          {/* Save & Apply + Clear Local Data */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E3E3E3] pt-4 dark:border-[#3C4043]">
             {confirmClear ? (
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-xs text-rose-500">Delete all local chats &amp; folders?</span>
@@ -278,18 +352,42 @@ export function ByokSettingsModal({
                 </div>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmClear(true)}
-                className="inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Clear all local chats &amp; folders</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(true)}
+                  className="inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Clear all local chats &amp; folders</span>
+                </button>
+
+                <div className="flex items-center gap-2">
+                  {savedBadge && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                      <Check className="h-3.5 w-3.5" />
+                      <span>Saved ✓</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSaveAndApply}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-4 py-2 text-xs font-medium text-white hover:bg-[#0842A0] dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>Save &amp; Apply Keys</span>
+                  </button>
+                </div>
+              </>
             )}
           </div>
         </div>
       </div>
+
+      <KaggleGuideModal
+        isOpen={showKaggleGuide}
+        onClose={() => setShowKaggleGuide(false)}
+      />
     </div>
   );
 }

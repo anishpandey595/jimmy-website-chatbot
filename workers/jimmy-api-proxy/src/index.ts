@@ -718,6 +718,75 @@ export default {
       );
     }
 
+    // Stateless pass-through CORS proxy for BYOK NVIDIA NIM requests (no key logging or storage)
+    if (url.pathname === '/proxy/nvidia' || url.pathname.startsWith('/proxy/nvidia/')) {
+      if (request.method !== 'POST' && request.method !== 'GET') {
+        return jsonResponse({ error: 'Method not allowed.' }, 405, origin, env);
+      }
+      const authHeader = request.headers.get('Authorization')?.trim();
+      if (!authHeader) {
+        return jsonResponse({ error: 'Missing Authorization header.' }, 401, origin, env);
+      }
+
+      const subPath = url.pathname.slice('/proxy/nvidia'.length) || '/chat/completions';
+      const targetUrl = `https://integrate.api.nvidia.com/v1${subPath}${url.search}`;
+
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await fetch(targetUrl, {
+          method: request.method,
+          headers: {
+            Authorization: authHeader,
+            Accept: request.headers.get('Accept') || 'text/event-stream, application/json',
+            ...(request.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: request.method === 'POST' ? await request.text() : undefined,
+        });
+      } catch {
+        return jsonResponse(
+          { error: 'Unable to reach NVIDIA NIM upstream (integrate.api.nvidia.com).' },
+          502,
+          origin,
+          env
+        );
+      }
+
+      if (!upstreamRes.ok) {
+        const errText = await upstreamRes.text().catch(() => '');
+        const ct = upstreamRes.headers.get('Content-Type') || '';
+        if (ct.includes('application/json') && errText) {
+          return new Response(errText, {
+            status: upstreamRes.status,
+            headers: {
+              'Content-Type': 'application/json',
+              ...securityHeaders(origin, env),
+            },
+          });
+        }
+        return jsonResponse(
+          { error: `NVIDIA NIM error (${upstreamRes.status}): ${errText.slice(0, 300) || upstreamRes.statusText}` },
+          upstreamRes.status,
+          origin,
+          env
+        );
+      }
+
+      const contentType = upstreamRes.headers.get('Content-Type') || 'application/json';
+      const responseHeaders: Record<string, string> = {
+        'Content-Type': contentType,
+        ...securityHeaders(origin, env),
+      };
+      if (contentType.includes('text/event-stream')) {
+        responseHeaders['Cache-Control'] = 'no-cache, no-transform';
+        responseHeaders['X-Accel-Buffering'] = 'no';
+      }
+
+      return new Response(upstreamRes.body, {
+        status: upstreamRes.status,
+        headers: responseHeaders,
+      });
+    }
+
     // Internal Kaggle GPU webhook routes (constant-time X-Kaggle-Secret verified)
     if (url.pathname.startsWith('/api/internal/')) {
       const providedSecret = request.headers.get('X-Kaggle-Secret') || '';

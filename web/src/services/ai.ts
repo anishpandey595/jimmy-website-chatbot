@@ -8,6 +8,64 @@ import {
 } from '../types';
 import { clearDriveToken, ensureValidGoogleToken } from './googleDrive';
 
+const PROVIDER_LABELS: Record<string, string> = {
+  gemini: 'Google Gemini',
+  groq: 'Groq',
+  nvidia: 'NVIDIA NIM',
+  grok: 'xAI Grok',
+  openrouter: 'OpenRouter',
+  kaggle: 'Kaggle / Ollama Tunnel',
+};
+
+async function extractProviderErrorMessage(res: Response, providerLabel: string): Promise<string> {
+  const errText = await res.text().catch(() => '');
+  let detail = '';
+  if (errText) {
+    try {
+      const parsed = JSON.parse(errText) as {
+        error?: string | { message?: string };
+        message?: string;
+        detail?: string;
+        title?: string;
+      };
+      if (typeof parsed.error === 'string') {
+        detail = parsed.error;
+      } else if (parsed.error && typeof parsed.error.message === 'string') {
+        detail = parsed.error.message;
+      } else {
+        detail = parsed.message || parsed.detail || parsed.title || '';
+      }
+    } catch {
+      detail = errText.slice(0, 250).trim();
+    }
+  }
+  const suffix = detail ? `: ${detail.slice(0, 250)}` : res.statusText ? ` (${res.statusText})` : '';
+  return `${providerLabel} HTTP ${res.status}${suffix}`;
+}
+
+function formatFetchError(err: unknown, provider: string, targetDesc?: string): Error {
+  if (
+    err instanceof TypeError ||
+    (err instanceof Error && /failed to fetch|networkerror|load failed/i.test(err.message))
+  ) {
+    if (provider === 'kaggle') {
+      return new Error(
+        `Could not reach your Kaggle/Ollama tunnel (${targetDesc || 'check Tunnel URL'}). Verify the notebook cell is running, the tunnel URL is active, and OLLAMA_ORIGINS="*" is set.`
+      );
+    }
+    if (provider === 'nvidia') {
+      return new Error(
+        `Could not reach the NVIDIA NIM proxy (${WORKER_URL || 'Worker'}). Check your internet connection and try again.`
+      );
+    }
+    const label = PROVIDER_LABELS[provider] || provider;
+    return new Error(
+      `Network or CORS error while connecting to ${label}. Check your internet connection, VPN/ad-blocker, or API key.`
+    );
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
 export interface StreamCallbacks {
   onStatus?: (status: string | null) => void;
   onChunk: (content: string, reasoning?: string) => void;
@@ -232,15 +290,20 @@ export async function streamChatResponse(
       const body: Record<string, unknown> = { contents: buildGeminiContents(history) };
       if (sysPrompt.trim()) body.systemInstruction = { parts: [{ text: sysPrompt.trim() }] };
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal,
-      });
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal,
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        throw formatFetchError(err, 'gemini');
+      }
       if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`Gemini error (${res.status}): ${errText.slice(0, 200)}`);
+        throw new Error(await extractProviderErrorMessage(res, PROVIDER_LABELS.gemini));
       }
       await consumeSSE(res, true, callbacks);
       return;
@@ -254,7 +317,10 @@ export async function streamChatResponse(
       baseUrl = 'https://api.groq.com/openai/v1';
       apiKey = byok.keys.groq.trim();
     } else if (model.provider === 'nvidia') {
-      baseUrl = 'https://integrate.api.nvidia.com/v1';
+      if (!WORKER_URL) {
+        throw new Error('Worker URL is not configured for the NVIDIA NIM CORS proxy.');
+      }
+      baseUrl = `${WORKER_URL}/proxy/nvidia`;
       apiKey = byok.keys.nvidia.trim();
     } else if (model.provider === 'grok') {
       baseUrl = 'https://api.x.ai/v1';
@@ -273,24 +339,30 @@ export async function streamChatResponse(
       throw new Error(`Enter your personal ${model.provider.toUpperCase()} API key in BYOK Settings.`);
     }
 
-    const res = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        ...extraHeaders,
-      },
-      body: JSON.stringify({
-        model: model.id,
-        messages: buildOpenAIMessages(history, sysPrompt),
-        stream: true,
-      }),
-      signal,
-    });
+    const providerLabel = PROVIDER_LABELS[model.provider] || model.provider;
+    let res: Response;
+    try {
+      res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          ...extraHeaders,
+        },
+        body: JSON.stringify({
+          model: model.id,
+          messages: buildOpenAIMessages(history, sysPrompt),
+          stream: true,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (signal.aborted) return;
+      throw formatFetchError(err, model.provider, baseUrl);
+    }
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`${model.provider} error (${res.status}): ${errText.slice(0, 200)}`);
+      throw new Error(await extractProviderErrorMessage(res, providerLabel));
     }
 
     await consumeSSE(res, false, callbacks);
@@ -308,14 +380,19 @@ export async function fetchByokKaggleModels(
   if (!clean.startsWith('https://')) {
     throw new Error('Tunnel URL must start with https://');
   }
-  const res = await fetch(`${clean}/models`, {
-    headers: {
-      Authorization: `Bearer ${apiKey.trim() || 'ollama'}`,
-      'ngrok-skip-browser-warning': 'true',
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${clean}/models`, {
+      headers: {
+        Authorization: `Bearer ${apiKey.trim() || 'ollama'}`,
+        'ngrok-skip-browser-warning': 'true',
+      },
+    });
+  } catch (err) {
+    throw formatFetchError(err, 'kaggle', clean);
+  }
   if (!res.ok) {
-    throw new Error(`Tunnel returned HTTP ${res.status}`);
+    throw new Error(await extractProviderErrorMessage(res, PROVIDER_LABELS.kaggle));
   }
   const data = (await res.json()) as { data?: Array<{ id: string }> };
   return (data.data || [])
