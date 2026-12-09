@@ -47,6 +47,8 @@ interface KaggleRuntimeInfo {
   stopRequested: boolean;
   error?: string;
   kernelSlug?: string;
+  stage?: string;
+  kaggleKernelStatus?: string;
 }
 
 interface ProviderCapConfig {
@@ -316,6 +318,8 @@ function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) 
     idleTimeoutMinutes: runtime.idleTimeoutMinutes || 15,
     lastHeartbeat: runtime.lastHeartbeat || null,
     kernelSlug: runtime.kernelSlug || null,
+    stage: runtime.stage || null,
+    kaggleKernelStatus: runtime.kaggleKernelStatus || null,
     error: error || null,
   };
 }
@@ -734,6 +738,8 @@ export default {
           lastHeartbeat: now,
           lastActivity: now,
           stopRequested: false,
+          stage: 'Online',
+          kaggleKernelStatus: 'running',
           error: undefined,
         };
         await saveKaggleRuntime(env, updated);
@@ -744,6 +750,24 @@ export default {
         await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
 
         return jsonResponse({ ok: true, state: 'online', tunnelUrl: validatedUrl }, 200, origin, env);
+      }
+
+      if (url.pathname === '/api/internal/kaggle-stage' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          stage?: string;
+          detail?: string;
+        };
+        const runtime = await loadKaggleRuntime(env);
+        if (runtime.state === 'starting' || runtime.state === 'online') {
+          const updated: KaggleRuntimeInfo = {
+            ...runtime,
+            stage: (body.stage || runtime.stage || 'Starting').slice(0, 80),
+            lastHeartbeat: Date.now(),
+            kaggleKernelStatus: 'running',
+          };
+          await saveKaggleRuntime(env, updated);
+        }
+        return jsonResponse({ ok: true }, 200, origin, env);
       }
 
       if (url.pathname === '/api/internal/kaggle-heartbeat' && request.method === 'POST') {
@@ -1062,6 +1086,8 @@ export default {
           lastActivity: now,
           stopRequested: false,
           kernelSlug,
+          stage: 'Queued on Kaggle',
+          kaggleKernelStatus: 'queued',
           error: undefined,
         };
         await saveKaggleRuntime(env, nextRuntime);
@@ -1083,6 +1109,7 @@ export default {
             enableGpu: true,
             enableInternet: true,
             accelerator: 'NvidiaTeslaT4',
+            machineShape: 'NvidiaTeslaT4',
             datasetDataSources: [],
             competitionDataSources: [],
             kernelDataSources: [],
@@ -1115,7 +1142,126 @@ export default {
       }
 
       if (url.pathname === '/api/admin/kaggle/status' && request.method === 'GET') {
-        return jsonResponse(buildKaggleStatusPayload(kaggleRuntime), 200, origin, env);
+        let current = kaggleRuntime;
+        if (
+          (current.state === 'starting' || current.state === 'stopping') &&
+          env.KAGGLE_USERNAME &&
+          env.KAGGLE_KEY
+        ) {
+          try {
+            const basicAuth = btoa(`${env.KAGGLE_USERNAME.trim()}:${env.KAGGLE_KEY.trim()}`);
+            const stRes = await fetch(
+              `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(
+                env.KAGGLE_USERNAME.trim()
+              )}&kernelSlug=jimmy-uncensored-gpu`,
+              { headers: { Authorization: `Basic ${basicAuth}` } }
+            );
+            if (stRes.ok) {
+              const kst = (await stRes.json()) as {
+                status?: string;
+                failureMessage?: string;
+              };
+              const kStatus = (kst.status || '').toLowerCase();
+              const failure = (kst.failureMessage || '').trim();
+
+              if (kStatus === 'error' || failure) {
+                current = {
+                  ...current,
+                  state: 'offline',
+                  tunnelUrl: '',
+                  kaggleKernelStatus: kst.status || 'error',
+                  stage: 'Failed',
+                  error: failure || 'Kaggle kernel failed with an error.',
+                };
+                await saveKaggleRuntime(env, current);
+              } else if (
+                (kStatus === 'complete' || kStatus === 'cancelacknowledged') &&
+                current.state === 'starting'
+              ) {
+                current = {
+                  ...current,
+                  state: 'offline',
+                  tunnelUrl: '',
+                  kaggleKernelStatus: kst.status,
+                  stage: 'Exited',
+                  error: 'Kaggle kernel exited before registering tunnel.',
+                };
+                await saveKaggleRuntime(env, current);
+              } else if (kStatus) {
+                const stageLabel =
+                  current.stage && current.stage !== 'Queued on Kaggle'
+                    ? current.stage
+                    : kStatus === 'queued'
+                      ? 'Queued on Kaggle'
+                      : kStatus === 'running'
+                        ? 'Starting Container'
+                        : current.stage;
+                current = {
+                  ...current,
+                  kaggleKernelStatus: kst.status,
+                  stage: stageLabel,
+                };
+                await saveKaggleRuntime(env, current);
+              }
+            }
+          } catch {
+            // Keep existing KV state if Kaggle status poll transiently fails
+          }
+        }
+        return jsonResponse(buildKaggleStatusPayload(current), 200, origin, env);
+      }
+
+      if (url.pathname === '/api/admin/kaggle/manual' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          tunnelUrl?: string;
+          modelId?: string;
+        };
+        let validatedUrl = '';
+        try {
+          validatedUrl = validateKaggleTunnelUrl(body.tunnelUrl || '');
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Invalid tunnel URL.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        let safeModelId =
+          kaggleRuntime.activeModelId ||
+          'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M';
+        try {
+          if (typeof body.modelId === 'string' && body.modelId.trim()) {
+            safeModelId = sanitizeKaggleModelId(body.modelId);
+          }
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Invalid modelId.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        const now = Date.now();
+        const updated: KaggleRuntimeInfo = {
+          ...kaggleRuntime,
+          state: 'online',
+          tunnelUrl: validatedUrl,
+          activeModelId: safeModelId,
+          registeredAt: now,
+          lastHeartbeat: now,
+          lastActivity: now,
+          stopRequested: false,
+          stage: 'Online (Manual)',
+          error: undefined,
+        };
+        await saveKaggleRuntime(env, updated);
+        state.kaggleBaseUrl = validatedUrl;
+        await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
+
+        return jsonResponse(buildKaggleStatusPayload(updated, now), 200, origin, env);
       }
 
       return jsonResponse({ error: 'Admin endpoint not found.' }, 404, origin, env);

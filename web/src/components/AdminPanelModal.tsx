@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
+  Link2,
   Play,
   Plus,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  connectManualKaggleTunnel,
   discoverAdminKaggleModels,
   fetchAdminConfig,
   fetchKaggleStatus,
@@ -37,6 +39,10 @@ const KAGGLE_PRESET_MODELS = [
   {
     id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
     label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
+  },
+  {
+    id: 'hf.co/bartowski/DeepSeek-R1-Distill-Qwen-32B-abliterated-GGUF:Q4_K_M',
+    label: 'DeepSeek-R1-Distill-32B Abliterated (Reasoning)',
   },
   { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
 ];
@@ -95,6 +101,8 @@ export function AdminPanelModal({
   const [kaggleCustomModel, setKaggleCustomModel] = useState('');
   const [kaggleIdleMinutes, setKaggleIdleMinutes] = useState(15);
   const [kaggleBusy, setKaggleBusy] = useState(false);
+  const [manualTunnelUrl, setManualTunnelUrl] = useState('');
+  const prevStateRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isOpen || !isAdmin || !googleToken) return;
@@ -112,7 +120,16 @@ export function AdminPanelModal({
     const poll = () => {
       fetchKaggleStatus(googleToken)
         .then((st) => {
-          if (!cancelled) setKaggleStatus(st);
+          if (cancelled) return;
+          setKaggleStatus(st);
+          if (
+            prevStateRef.current !== null &&
+            prevStateRef.current !== st.state &&
+            (st.state === 'online' || st.state === 'offline')
+          ) {
+            onConfigSaved();
+          }
+          prevStateRef.current = st.state;
         })
         .catch(() => {});
     };
@@ -122,7 +139,7 @@ export function AdminPanelModal({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isOpen, isAdmin, googleToken]);
+  }, [isOpen, isAdmin, googleToken, onConfigSaved]);
 
   if (!isOpen || !isAdmin) return null;
 
@@ -216,6 +233,34 @@ export function AdminPanelModal({
       onConfigSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to stop Kaggle GPU');
+    } finally {
+      setKaggleBusy(false);
+    }
+  };
+
+  const handleManualConnect = async () => {
+    if (!googleToken) return;
+    const url = manualTunnelUrl.trim();
+    if (!url) {
+      setError('Enter a https://....trycloudflare.com/v1 tunnel URL.');
+      return;
+    }
+    const chosenModel =
+      kagglePreset === '__custom__' ? kaggleCustomModel.trim() : kagglePreset;
+    setKaggleBusy(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      const st = await connectManualKaggleTunnel(
+        googleToken,
+        url,
+        chosenModel || 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M'
+      );
+      setKaggleStatus(st);
+      setStatusMsg('Manual Kaggle tunnel connected & Online!');
+      onConfigSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Manual connect failed');
     } finally {
       setKaggleBusy(false);
     }
@@ -352,7 +397,7 @@ export function AdminPanelModal({
                   {kaggleStatus?.state === 'online'
                     ? 'Online'
                     : kaggleStatus?.state === 'starting'
-                      ? 'Starting (~2-3 min)'
+                      ? kaggleStatus.stage || 'Starting (~2-3 min)'
                       : kaggleStatus?.state === 'stopping'
                         ? 'Stopping...'
                         : 'Offline'}
@@ -449,6 +494,31 @@ export function AdminPanelModal({
                   <Square className="h-3.5 w-3.5" />
                   <span>Stop GPU</span>
                 </button>
+              </div>
+
+              {/* Quick Manual Tunnel URL Fallback */}
+              <div className="mt-3 border-t border-[#E3E3E3] pt-2.5 dark:border-[#3C4043]">
+                <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+                  Manual Tunnel URL Fallback (optional, if Kaggle queue is slow)
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="url"
+                    value={manualTunnelUrl}
+                    onChange={(e) => setManualTunnelUrl(e.target.value)}
+                    placeholder="https://....trycloudflare.com/v1"
+                    className="min-w-[200px] flex-1 rounded-xl border border-[#E3E3E3] bg-white px-3 py-1.5 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={kaggleBusy}
+                    onClick={() => void handleManualConnect()}
+                    className="inline-flex items-center gap-1 rounded-full border border-[#E3E3E3] bg-white px-3 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-50 dark:border-[#3C4043] dark:bg-[#1E1F20] dark:hover:bg-white/5"
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                    <span>Connect Tunnel</span>
+                  </button>
+                </div>
               </div>
             </div>
 

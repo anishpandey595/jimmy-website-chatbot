@@ -136,3 +136,19 @@ export async function stopKaggleGpu(token: string): Promise<KaggleGpuStatusRespo
   }
   return (await res.json()) as KaggleGpuStatusResponse;
 }
+
+export async function connectManualKaggleTunnel(
+  token: string,
+  tunnelUrl: string,
+  modelId: string
+): Promise<KaggleGpuStatusResponse> {
+  const res = await workerFetch('/api/admin/kaggle/manual', token, {
+    method: 'POST',
+    body: JSON.stringify({ tunnelUrl, modelId }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Manual connect failed (${res.status})`);
+  }
+  return (await res.json()) as KaggleGpuStatusResponse;
+}

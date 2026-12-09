@@ -95,6 +95,8 @@ export interface KaggleGpuStatusResponse {
   idleTimeoutMinutes: number;
   lastHeartbeat: number | null;
   kernelSlug: string | null;
+  stage?: string | null;
+  kaggleKernelStatus?: string | null;
   error: string | null;
 }
 

@@ -158,7 +158,7 @@ export function App() {
         .catch(() => {});
     };
     poll();
-    const timer = window.setInterval(poll, 10000);
+    const timer = window.setInterval(poll, 5000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -495,7 +495,7 @@ export function App() {
                   {kaggleStatus.state === 'online'
                     ? 'GPU Online'
                     : kaggleStatus.state === 'starting'
-                      ? 'GPU Starting'
+                      ? kaggleStatus.stage || 'GPU Starting'
                       : 'Stopping'}
                 </span>
                 {kaggleStatus.state !== 'stopping' && (

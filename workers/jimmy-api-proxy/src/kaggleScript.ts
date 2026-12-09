@@ -83,6 +83,21 @@ def post_webhook(path: str, payload: dict) -> dict:
         return json.loads(raw) if raw else {}
 
 
+def report_stage(stage: str, detail: str = "") -> None:
+    try:
+        post_webhook(
+            "/api/internal/kaggle-stage",
+            {
+                "stage": stage,
+                "detail": detail,
+                "modelId": MODEL_ID,
+                "uptimeSeconds": int(time.time() - start_time),
+            },
+        )
+    except Exception as exc:
+        log(f"Stage webhook warning ({stage}): {exc}")
+
+
 def cleanup_and_exit(reason: str, exit_code: int = 0) -> None:
     log(f"Shutting down: {reason}")
     for name, proc in [("cloudflared", cloudflared_proc), ("ollama", ollama_proc)]:
@@ -124,6 +139,7 @@ signal.signal(signal.SIGINT, handle_signal)
 
 
 def install_dependencies() -> None:
+    report_stage("Installing", "Installing zstd, Ollama, and cloudflared...")
     log("Installing zstd...")
     run_cmd(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq zstd curl wget"])
 
@@ -171,6 +187,7 @@ def start_ollama() -> None:
 
 
 def pull_model() -> list[str]:
+    report_stage("Pulling Model", f"Pulling {MODEL_ID}...")
     log(f"Pulling model: {MODEL_ID} ...")
     proc = subprocess.Popen(
         ["ollama", "pull", MODEL_ID],
@@ -195,6 +212,7 @@ def pull_model() -> list[str]:
 
 def start_cloudflared() -> str:
     global cloudflared_proc
+    report_stage("Starting Tunnel", "Opening cloudflared tunnel...")
     log("Starting cloudflared tunnel (--protocol http2)...")
     cloudflared_proc = subprocess.Popen(
         ["cloudflared", "tunnel", "--url", "http://127.0.0.1:11434", "--protocol", "http2", "--no-autoupdate"],
