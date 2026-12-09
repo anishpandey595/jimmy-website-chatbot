@@ -1,13 +1,14 @@
 import {
   WORKER_URL,
   type ByokSettings,
+  type ChatUsageMeta,
   type Message,
   type ModelDefinition,
 } from '../types';
 
 export interface StreamCallbacks {
   onChunk: (content: string, reasoning?: string) => void;
-  onDone: (content: string, reasoning?: string) => void;
+  onDone: (content: string, reasoning?: string, meta?: ChatUsageMeta) => void;
   onError: (error: Error) => void;
 }
 
@@ -75,6 +76,8 @@ async function consumeSSE(
   let buffer = '';
   let content = '';
   let reasoning = '';
+  let currentEvent = '';
+  let meta: ChatUsageMeta | undefined;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -85,11 +88,23 @@ async function consumeSSE(
 
     for (const line of lines) {
       const trimmed = line.trim();
+      if (!trimmed) {
+        currentEvent = '';
+        continue;
+      }
+      if (trimmed.startsWith('event:')) {
+        currentEvent = trimmed.slice(6).trim();
+        continue;
+      }
       if (!trimmed.startsWith('data:')) continue;
       const jsonStr = trimmed.slice(5).trim();
       if (!jsonStr || jsonStr === '[DONE]') continue;
       try {
         const parsed = JSON.parse(jsonStr);
+        if (currentEvent === 'jimmy_meta') {
+          meta = parsed as ChatUsageMeta;
+          continue;
+        }
         if (isGemini) {
           const text = parsed?.candidates?.[0]?.content?.parts
             ?.map((p: { text?: string }) => p.text || '')
@@ -115,7 +130,7 @@ async function consumeSSE(
     }
   }
 
-  callbacks.onDone(content || '(No response returned)', reasoning || undefined);
+  callbacks.onDone(content || '(No response returned)', reasoning || undefined, meta);
 }
 
 export async function streamChatResponse(

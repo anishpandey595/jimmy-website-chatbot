@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   Cloud,
@@ -18,11 +18,18 @@ import { Composer } from './components/Composer';
 import { JimmyLogo } from './components/JimmyLogo';
 import { ModelSelector } from './components/ModelSelector';
 import { Sidebar } from './components/Sidebar';
+import { UsageBar } from './components/UsageBar';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { useAppState } from './hooks/useAppState';
 import { useTheme } from './hooks/useTheme';
 import { streamChatResponse } from './services/ai';
-import { GOOGLE_CLIENT_ID, type Attachment, type Message } from './types';
+import { fetchUsage } from './services/workerApi';
+import {
+  GOOGLE_CLIENT_ID,
+  type Attachment,
+  type Message,
+  type ProviderUsageSnapshot,
+} from './types';
 
 export function App() {
   const {
@@ -77,6 +84,8 @@ export function App() {
 
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [usageByProvider, setUsageByProvider] = useState<Record<string, ProviderUsageSnapshot>>({});
+  const [lastTurnTokens, setLastTurnTokens] = useState<number>(0);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -108,6 +117,25 @@ export function App() {
     availableModels.find((m) => m.id === byokSettings.selectedModelId) ||
     availableModels.find((m) => m.id === workerUser?.defaultModelId) ||
     availableModels[0];
+
+  useEffect(() => {
+    if (!googleToken || !isApproved) {
+      setUsageByProvider({});
+      return;
+    }
+    fetchUsage(googleToken)
+      .then((res) => setUsageByProvider(res.providers || {}))
+      .catch(() => {});
+  }, [googleToken, isApproved]);
+
+  const contextTokens = useMemo(() => {
+    if (!activeChat) return 0;
+    const totalChars = activeChat.messages.reduce(
+      (sum, m) => sum + (m.content?.length || 0) + (m.reasoning?.length || 0),
+      0
+    );
+    return Math.ceil(totalChars / 4);
+  }, [activeChat]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current;
@@ -189,12 +217,21 @@ export function App() {
             }));
             if (autoScrollRef.current) scrollToBottom('auto');
           },
-          onDone: (fullText, reasoning) => {
+          onDone: (fullText, reasoning, meta) => {
             updateMessage(chatId, assistantMsgId, (m) => ({
               ...m,
               content: fullText,
               reasoning,
             }));
+            if (meta?.rateLimits) {
+              setUsageByProvider((prev) => ({
+                ...prev,
+                [meta.rateLimits.provider]: meta.rateLimits,
+              }));
+            }
+            if (meta?.usage?.totalTokens) {
+              setLastTurnTokens(meta.usage.totalTokens);
+            }
             setStreamingMsgId(null);
             if (byokSettings.autoSpeak && fullText) {
               speakText(assistantMsgId, fullText);
@@ -529,6 +566,17 @@ export function App() {
               <ArrowDown className="h-4 w-4" />
             </button>
           </div>
+        )}
+
+        {/* Quota & Token Usage Pill */}
+        {activeModel && (
+          <UsageBar
+            snapshot={usageByProvider[activeModel.provider]}
+            providerLabel={activeModel.provider.toUpperCase()}
+            contextTokens={contextTokens}
+            lastTurnTokens={lastTurnTokens}
+            isByokMode={activeModel.source === 'byok' || byokSettings.useByokMode || !isApproved}
+          />
         )}
 
         {/* Composer */}

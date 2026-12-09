@@ -84,6 +84,53 @@ export interface ApprovedUserRule {
   note?: string;
 }
 
+export interface ProviderCapConfig {
+  dailyRequests: number;
+  weeklyRequests: number;
+  monthlyRequests: number;
+  dailyTokens: number;
+  weeklyTokens: number;
+  monthlyTokens: number;
+}
+
+export interface UsageBucket {
+  requests: number;
+  tokens: number;
+}
+
+export interface LiveRateLimitSnapshot {
+  source: 'live' | 'tracked';
+  limitRequests?: number;
+  remainingRequests?: number;
+  resetRequests?: string;
+  limitTokens?: number;
+  remainingTokens?: number;
+  resetTokens?: string;
+  updatedAt: number;
+}
+
+export interface ProviderUsageSnapshot {
+  provider: ProviderId;
+  caps: ProviderCapConfig;
+  user: { day: UsageBucket; week: UsageBucket; month: UsageBucket };
+  providerTotal: { day: UsageBucket; week: UsageBucket; month: UsageBucket };
+  liveHeaders: LiveRateLimitSnapshot;
+  resets: {
+    dayResetIso: string;
+    weekResetIso: string;
+    monthResetIso: string;
+  };
+}
+
+export interface UsageResponse {
+  providers: Record<string, ProviderUsageSnapshot>;
+}
+
+export interface ChatUsageMeta {
+  usage: { promptTokens: number; completionTokens: number; totalTokens: number };
+  rateLimits: ProviderUsageSnapshot;
+}
+
 export interface WorkerAdminConfigResponse {
   defaultModelId: string;
   globalSystemPrompt: string;
@@ -97,6 +144,7 @@ export interface WorkerAdminConfigResponse {
   };
   models: ModelDefinition[];
   approvedUsers: ApprovedUserRule[];
+  providerCaps?: Record<string, ProviderCapConfig>;
 }
 
 export interface ByokSettings {

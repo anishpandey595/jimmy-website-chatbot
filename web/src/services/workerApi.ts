@@ -2,7 +2,9 @@ import {
   WORKER_URL,
   type ApprovedUserRule,
   type ModelDefinition,
+  type ProviderCapConfig,
   type ProviderId,
+  type UsageResponse,
   type WorkerAdminConfigResponse,
   type WorkerMeResponse,
 } from '../types';
@@ -30,6 +32,14 @@ export async function fetchWorkerMe(token: string): Promise<WorkerMeResponse> {
   return (await res.json()) as WorkerMeResponse;
 }
 
+export async function fetchUsage(token: string): Promise<UsageResponse> {
+  const res = await workerFetch('/api/usage', token);
+  if (!res.ok) {
+    throw new Error(`Usage fetch failed (${res.status})`);
+  }
+  return (await res.json()) as UsageResponse;
+}
+
 export async function fetchAdminConfig(token: string): Promise<WorkerAdminConfigResponse> {
   const res = await workerFetch('/api/admin/config', token);
   if (!res.ok) {
@@ -49,6 +59,7 @@ export async function saveAdminConfig(
     keys?: Partial<Record<'gemini' | 'groq' | 'nvidia' | 'grok', string>>;
     models?: ModelDefinition[];
     approvedUsers?: ApprovedUserRule[];
+    providerCaps?: Record<string, ProviderCapConfig>;
   }
 ): Promise<void> {
   const res = await workerFetch('/api/admin/config', token, {

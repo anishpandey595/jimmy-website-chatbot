@@ -22,9 +22,34 @@ interface ModelInfo {
 
 interface ApprovedUserRule {
   email: string;
-  allowedModels: string[]; // empty = all enabled models, or explicit list of model IDs
+  allowedModels: string[];
   dailyLimit: number;
   note?: string;
+}
+
+interface ProviderCapConfig {
+  dailyRequests: number;
+  weeklyRequests: number;
+  monthlyRequests: number;
+  dailyTokens: number;
+  weeklyTokens: number;
+  monthlyTokens: number;
+}
+
+interface UsageBucket {
+  requests: number;
+  tokens: number;
+}
+
+interface LiveRateLimitSnapshot {
+  source: 'live' | 'tracked';
+  limitRequests?: number;
+  remainingRequests?: number;
+  resetRequests?: string;
+  limitTokens?: number;
+  remainingTokens?: number;
+  resetTokens?: string;
+  updatedAt: number;
 }
 
 interface StoredAdminState {
@@ -35,6 +60,7 @@ interface StoredAdminState {
   encryptedKeys: Partial<Record<'gemini' | 'groq' | 'nvidia' | 'grok', string>>;
   models: ModelInfo[];
   approvedUsers: Record<string, ApprovedUserRule>;
+  providerCaps: Record<ProviderId, ProviderCapConfig>;
 }
 
 interface VerifiedUser {
@@ -45,6 +71,49 @@ interface VerifiedUser {
 }
 
 const ADMIN_STATE_KV_KEY = 'admin:state:v2';
+
+const DEFAULT_PROVIDER_CAPS: Record<ProviderId, ProviderCapConfig> = {
+  gemini: {
+    dailyRequests: 1500,
+    weeklyRequests: 10000,
+    monthlyRequests: 40000,
+    dailyTokens: 1000000,
+    weeklyTokens: 7000000,
+    monthlyTokens: 25000000,
+  },
+  groq: {
+    dailyRequests: 14400,
+    weeklyRequests: 100000,
+    monthlyRequests: 400000,
+    dailyTokens: 500000,
+    weeklyTokens: 3500000,
+    monthlyTokens: 15000000,
+  },
+  nvidia: {
+    dailyRequests: 1000,
+    weeklyRequests: 5000,
+    monthlyRequests: 20000,
+    dailyTokens: 1000000,
+    weeklyTokens: 5000000,
+    monthlyTokens: 20000000,
+  },
+  grok: {
+    dailyRequests: 1000,
+    weeklyRequests: 5000,
+    monthlyRequests: 20000,
+    dailyTokens: 1000000,
+    weeklyTokens: 5000000,
+    monthlyTokens: 20000000,
+  },
+  kaggle: {
+    dailyRequests: 5000,
+    weeklyRequests: 35000,
+    monthlyRequests: 150000,
+    dailyTokens: 5000000,
+    weeklyTokens: 35000000,
+    monthlyTokens: 150000000,
+  },
+};
 
 const DEFAULT_MODELS: ModelInfo[] = [
   { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', provider: 'gemini', badges: ['Fast', 'Vision', 'Audio', 'PDF'], enabled: true },
@@ -63,6 +132,7 @@ const DEFAULT_ADMIN_STATE: StoredAdminState = {
   encryptedKeys: {},
   models: DEFAULT_MODELS,
   approvedUsers: {},
+  providerCaps: DEFAULT_PROVIDER_CAPS,
 };
 
 // ---------------- Security Helpers ----------------
@@ -90,12 +160,7 @@ function securityHeaders(origin: string | null, env: Env): Record<string, string
   return headers;
 }
 
-function jsonResponse(
-  data: unknown,
-  status: number,
-  origin: string | null,
-  env: Env
-): Response {
+function jsonResponse(data: unknown, status: number, origin: string | null, env: Env): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
@@ -106,7 +171,7 @@ function jsonResponse(
 }
 
 function isOriginAllowed(origin: string | null, env: Env): boolean {
-  if (!origin) return true; // Non-browser curl/server calls
+  if (!origin) return true;
   const allowed = (env.ALLOWED_ORIGINS || 'https://anishpandey595.github.io,http://localhost:5173')
     .split(',')
     .map((s) => s.trim())
@@ -202,6 +267,105 @@ function maskKey(plain: string): { configured: boolean; last4: string } {
   };
 }
 
+// ---------------- Time & Usage Helpers ----------------
+
+function getPeriodKeys(now = new Date()) {
+  const day = now.toISOString().slice(0, 10);
+  const month = now.toISOString().slice(0, 7);
+
+  // ISO week YYYY-Www
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  const week = `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+
+  // Reset timestamps (UTC)
+  const dayReset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  const daysToMonday = (8 - (now.getUTCDay() || 7)) % 7 || 7;
+  const weekReset = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + daysToMonday)
+  );
+  const monthReset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+
+  return {
+    day,
+    week,
+    month,
+    resets: {
+      dayResetIso: dayReset.toISOString(),
+      weekResetIso: weekReset.toISOString(),
+      monthResetIso: monthReset.toISOString(),
+    },
+  };
+}
+
+async function readBucket(env: Env, key: string): Promise<UsageBucket> {
+  const data = await env.JIMMY_KV.get<UsageBucket>(key, 'json');
+  return data || { requests: 0, tokens: 0 };
+}
+
+async function incrementBucket(
+  env: Env,
+  key: string,
+  addRequests: number,
+  addTokens: number,
+  ttlSeconds: number
+): Promise<UsageBucket> {
+  const curr = await readBucket(env, key);
+  const next: UsageBucket = {
+    requests: curr.requests + addRequests,
+    tokens: curr.tokens + addTokens,
+  };
+  await env.JIMMY_KV.put(key, JSON.stringify(next), { expirationTtl: ttlSeconds });
+  return next;
+}
+
+async function recordUsageMetrics(
+  env: Env,
+  email: string,
+  provider: ProviderId,
+  addRequests: number,
+  addTokens: number
+) {
+  const { day, week, month } = getPeriodKeys();
+  await Promise.all([
+    incrementBucket(env, `usage:user:${email}:day:${day}`, addRequests, addTokens, 172800),
+    incrementBucket(env, `usage:user:${email}:week:${week}`, addRequests, addTokens, 864000),
+    incrementBucket(env, `usage:user:${email}:month:${month}`, addRequests, addTokens, 3024000),
+    incrementBucket(env, `usage:prov:${provider}:day:${day}`, addRequests, addTokens, 172800),
+    incrementBucket(env, `usage:prov:${provider}:week:${week}`, addRequests, addTokens, 864000),
+    incrementBucket(env, `usage:prov:${provider}:month:${month}`, addRequests, addTokens, 3024000),
+  ]);
+}
+
+function parseRateLimitHeaders(
+  headers: Headers,
+  is429 = false
+): LiveRateLimitSnapshot | null {
+  const limitReq = headers.get('x-ratelimit-limit-requests');
+  const remReq = headers.get('x-ratelimit-remaining-requests');
+  const resetReq = headers.get('x-ratelimit-reset-requests');
+  const limitTok = headers.get('x-ratelimit-limit-tokens');
+  const remTok = headers.get('x-ratelimit-remaining-tokens');
+  const resetTok = headers.get('x-ratelimit-reset-tokens');
+
+  const hasAny = Boolean(limitReq || remReq || resetReq || limitTok || remTok || resetTok || is429);
+  if (!hasAny) return null;
+
+  return {
+    source: limitReq || remReq || limitTok || remTok ? 'live' : 'tracked',
+    limitRequests: limitReq ? Number(limitReq) : undefined,
+    remainingRequests: is429 ? 0 : remReq !== null ? Number(remReq) : undefined,
+    resetRequests: resetReq || undefined,
+    limitTokens: limitTok ? Number(limitTok) : undefined,
+    remainingTokens: is429 ? 0 : remTok !== null ? Number(remTok) : undefined,
+    resetTokens: resetTok || undefined,
+    updatedAt: Date.now(),
+  };
+}
+
 // ---------------- Auth & State ----------------
 
 async function verifyGoogleToken(request: Request, env: Env): Promise<VerifiedUser | null> {
@@ -229,7 +393,6 @@ async function verifyGoogleToken(request: Request, env: Env): Promise<VerifiedUs
     exp?: string;
   };
 
-  // Strict audience / client_id validation
   const expectedClientId = (env.GOOGLE_CLIENT_ID || '').trim();
   if (expectedClientId && info.aud !== expectedClientId && info.azp !== expectedClientId) {
     return null;
@@ -274,6 +437,7 @@ async function loadAdminState(env: Env): Promise<StoredAdminState> {
     models: stored.models && stored.models.length > 0 ? stored.models : DEFAULT_MODELS,
     encryptedKeys: stored.encryptedKeys || {},
     approvedUsers: stored.approvedUsers || {},
+    providerCaps: { ...DEFAULT_PROVIDER_CAPS, ...(stored.providerCaps || {}) },
   };
 }
 
@@ -308,7 +472,6 @@ async function getAllowedModelsForUser(
   state: StoredAdminState,
   env: Env
 ): Promise<{ approved: boolean; dailyLimit: number; models: ModelInfo[] }> {
-  // Only expose models whose provider is actually configured
   const [geminiKey, groqKey, nvidiaKey, grokKey] = await Promise.all([
     resolveProviderKey('gemini', state, env),
     resolveProviderKey('groq', state, env),
@@ -343,10 +506,37 @@ async function getAllowedModelsForUser(
   };
 }
 
+async function buildUsageSnapshot(
+  email: string,
+  provider: ProviderId,
+  state: StoredAdminState,
+  env: Env
+) {
+  const { day, week, month, resets } = getPeriodKeys();
+  const [userDay, userWeek, userMonth, provDay, provWeek, provMonth, live] = await Promise.all([
+    readBucket(env, `usage:user:${email}:day:${day}`),
+    readBucket(env, `usage:user:${email}:week:${week}`),
+    readBucket(env, `usage:user:${email}:month:${month}`),
+    readBucket(env, `usage:prov:${provider}:day:${day}`),
+    readBucket(env, `usage:prov:${provider}:week:${week}`),
+    readBucket(env, `usage:prov:${provider}:month:${month}`),
+    env.JIMMY_KV.get<LiveRateLimitSnapshot>(`ratelimit:live:${provider}`, 'json'),
+  ]);
+
+  return {
+    provider,
+    caps: state.providerCaps[provider] || DEFAULT_PROVIDER_CAPS[provider],
+    user: { day: userDay, week: userWeek, month: userMonth },
+    providerTotal: { day: provDay, week: provWeek, month: provMonth },
+    liveHeaders: live || { source: 'tracked' as const, updatedAt: Date.now() },
+    resets,
+  };
+}
+
 // ---------------- Request Handler ----------------
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const origin = request.headers.get('Origin');
 
@@ -361,7 +551,6 @@ export default {
       return jsonResponse({ error: 'Origin not allowed by CORS policy.' }, 403, origin, env);
     }
 
-    // Public health endpoint
     if (url.pathname === '/health' && request.method === 'GET') {
       return jsonResponse(
         { ok: true, service: 'jimmy-api-proxy', timestamp: Date.now() },
@@ -371,7 +560,6 @@ export default {
       );
     }
 
-    // All /api/* routes require cryptographic Google OAuth verification
     const user = await verifyGoogleToken(request, env);
     if (!user) {
       return jsonResponse({ error: 'Unauthorized: Valid Google Bearer token required.' }, 401, origin, env);
@@ -383,8 +571,8 @@ export default {
     // GET /api/me
     if (url.pathname === '/api/me' && request.method === 'GET') {
       const access = await getAllowedModelsForUser(user, state, env);
-      const today = new Date().toISOString().slice(0, 10);
-      const usedToday = Number((await env.JIMMY_KV.get(`quota:${user.email}:${today}`)) || '0');
+      const { day } = getPeriodKeys();
+      const userDay = await readBucket(env, `usage:user:${user.email}:day:${day}`);
       const resolvedDefault =
         access.models.find((m) => m.id === state.defaultModelId)?.id ||
         access.models[0]?.id ||
@@ -397,7 +585,7 @@ export default {
           role: admin ? 'admin' : 'user',
           approved: access.approved,
           dailyLimit: access.dailyLimit,
-          usedToday,
+          usedToday: userDay.requests,
           models: access.models,
           defaultModelId: resolvedDefault,
           globalSystemPrompt: state.globalSystemPrompt,
@@ -406,6 +594,20 @@ export default {
         origin,
         env
       );
+    }
+
+    // GET /api/usage
+    if (url.pathname === '/api/usage' && request.method === 'GET') {
+      const access = await getAllowedModelsForUser(user, state, env);
+      const activeProviders = Array.from(new Set(access.models.map((m) => m.provider)));
+      const snapshots = await Promise.all(
+        activeProviders.map((p) => buildUsageSnapshot(user.email, p, state, env))
+      );
+      const providersMap: Record<string, unknown> = {};
+      for (const s of snapshots) {
+        providersMap[s.provider] = s;
+      }
+      return jsonResponse({ providers: providersMap }, 200, origin, env);
     }
 
     // Admin-only routes
@@ -436,6 +638,7 @@ export default {
             },
             models: state.models,
             approvedUsers: Object.values(state.approvedUsers),
+            providerCaps: state.providerCaps,
           },
           200,
           origin,
@@ -452,14 +655,17 @@ export default {
           keys?: Partial<Record<'gemini' | 'groq' | 'nvidia' | 'grok', string>>;
           models?: ModelInfo[];
           approvedUsers?: ApprovedUserRule[];
+          providerCaps?: Partial<Record<ProviderId, ProviderCapConfig>>;
         };
 
         if (typeof body.defaultModelId === 'string') state.defaultModelId = body.defaultModelId;
         if (typeof body.globalSystemPrompt === 'string') {
           state.globalSystemPrompt = body.globalSystemPrompt;
         }
-        if (typeof body.kaggleBaseUrl === 'string' && body.kaggleBaseUrl.trim()) {
-          state.kaggleBaseUrl = validateExternalHttpsUrl(body.kaggleBaseUrl);
+        if (typeof body.kaggleBaseUrl === 'string') {
+          state.kaggleBaseUrl = body.kaggleBaseUrl.trim()
+            ? validateExternalHttpsUrl(body.kaggleBaseUrl)
+            : '';
         }
         if (typeof body.kaggleApiKey === 'string' && body.kaggleApiKey.trim()) {
           state.kaggleApiKeyEnc = await encryptSecret(body.kaggleApiKey.trim(), env);
@@ -488,6 +694,16 @@ export default {
             };
           }
           state.approvedUsers = map;
+        }
+        if (body.providerCaps) {
+          for (const pid of ['gemini', 'groq', 'nvidia', 'grok', 'kaggle'] as const) {
+            if (body.providerCaps[pid]) {
+              state.providerCaps[pid] = {
+                ...DEFAULT_PROVIDER_CAPS[pid],
+                ...body.providerCaps[pid],
+              };
+            }
+          }
         }
 
         await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
@@ -563,7 +779,7 @@ export default {
       return jsonResponse({ error: 'Admin endpoint not found.' }, 404, origin, env);
     }
 
-    // POST /api/chat — Hardened Streaming Proxy
+    // POST /api/chat — Hardened Streaming Proxy with Live Usage & Rate-Limit Tracking
     if (url.pathname === '/api/chat' && request.method === 'POST') {
       const access = await getAllowedModelsForUser(user, state, env);
       if (!access.approved) {
@@ -592,11 +808,9 @@ export default {
         );
       }
 
-      // Daily quota check & increment
-      const today = new Date().toISOString().slice(0, 10);
-      const quotaKey = `quota:${user.email}:${today}`;
-      const used = Number((await env.JIMMY_KV.get(quotaKey)) || '0');
-      if (used >= access.dailyLimit) {
+      const { day } = getPeriodKeys();
+      const userDay = await readBucket(env, `usage:user:${user.email}:day:${day}`);
+      if (userDay.requests >= access.dailyLimit) {
         return jsonResponse(
           { error: `Daily quota reached (${access.dailyLimit} requests/day).` },
           429,
@@ -604,7 +818,6 @@ export default {
           env
         );
       }
-      await env.JIMMY_KV.put(quotaKey, String(used + 1), { expirationTtl: 172800 });
 
       const apiKey = await resolveProviderKey(model.provider, state, env);
       if (!apiKey && model.provider !== 'kaggle') {
@@ -619,8 +832,9 @@ export default {
       let upstreamUrl = '';
       const upstreamHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
       let upstreamBody = '';
+      const isGemini = model.provider === 'gemini';
 
-      if (model.provider === 'gemini') {
+      if (isGemini) {
         upstreamUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
           model.id
         )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
@@ -649,6 +863,7 @@ export default {
           model: model.id,
           messages: body.messages || [],
           stream: true,
+          stream_options: { include_usage: true },
         });
       }
 
@@ -657,6 +872,15 @@ export default {
         headers: upstreamHeaders,
         body: upstreamBody,
       });
+
+      const liveSnapshot = parseRateLimitHeaders(upstreamRes.headers, upstreamRes.status === 429);
+      if (liveSnapshot) {
+        ctx.waitUntil(
+          env.JIMMY_KV.put(`ratelimit:live:${model.provider}`, JSON.stringify(liveSnapshot), {
+            expirationTtl: 86400,
+          })
+        );
+      }
 
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
@@ -668,7 +892,79 @@ export default {
         );
       }
 
-      return new Response(upstreamRes.body, {
+      if (!upstreamRes.body) {
+        return jsonResponse({ error: 'Upstream returned empty stream.' }, 502, origin, env);
+      }
+
+      // Stream pass-through + usage parser + trailing jimmy_meta SSE event
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+
+      ctx.waitUntil(
+        (async () => {
+          const reader = upstreamRes.body!.getReader();
+          let buffer = '';
+          let promptTokens = 0;
+          let completionTokens = 0;
+          let totalTokens = 0;
+
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              await writer.write(value);
+
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith('data:')) continue;
+                const rawJson = trimmed.slice(5).trim();
+                if (!rawJson || rawJson === '[DONE]') continue;
+                try {
+                  const parsed = JSON.parse(rawJson);
+                  if (isGemini && parsed?.usageMetadata) {
+                    promptTokens = Number(parsed.usageMetadata.promptTokenCount || promptTokens);
+                    completionTokens = Number(
+                      parsed.usageMetadata.candidatesTokenCount || completionTokens
+                    );
+                    totalTokens = Number(
+                      parsed.usageMetadata.totalTokenCount || promptTokens + completionTokens
+                    );
+                  } else if (!isGemini && parsed?.usage) {
+                    promptTokens = Number(parsed.usage.prompt_tokens || promptTokens);
+                    completionTokens = Number(parsed.usage.completion_tokens || completionTokens);
+                    totalTokens = Number(
+                      parsed.usage.total_tokens || promptTokens + completionTokens
+                    );
+                  }
+                } catch {
+                  // Ignore partial JSON
+                }
+              }
+            }
+
+            await recordUsageMetrics(env, user.email, model.provider, 1, totalTokens);
+            const snapshot = await buildUsageSnapshot(user.email, model.provider, state, env);
+            const metaPayload = {
+              usage: { promptTokens, completionTokens, totalTokens },
+              rateLimits: snapshot,
+            };
+            await writer.write(
+              encoder.encode(`event: jimmy_meta\ndata: ${JSON.stringify(metaPayload)}\n\n`)
+            );
+          } catch {
+            // Stream aborted or closed
+          } finally {
+            await writer.close().catch(() => {});
+          }
+        })()
+      );
+
+      return new Response(readable, {
         status: 200,
         headers: {
           'Content-Type': 'text/event-stream; charset=utf-8',

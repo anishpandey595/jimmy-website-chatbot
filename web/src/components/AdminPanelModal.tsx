@@ -91,6 +91,7 @@ export function AdminPanelModal({
         },
         models: config.models,
         approvedUsers: config.approvedUsers,
+        providerCaps: config.providerCaps,
       });
       setKeyInputs({ gemini: '', groq: '', nvidia: '', grok: '' });
       setKaggleKeyInput('');
@@ -465,6 +466,94 @@ export function AdminPanelModal({
                 )}
               </div>
             </div>
+
+            {/* Provider Quota Caps */}
+            {config.providerCaps && (
+              <div>
+                <h3 className="mb-2 text-xs font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
+                  Default Provider Quota Caps (Daily / Weekly / Monthly Requests)
+                </h3>
+                <div className="space-y-2 rounded-2xl border border-[#E3E3E3] p-3 dark:border-[#3C4043]">
+                  {(['gemini', 'groq', 'nvidia', 'grok', 'kaggle'] as const).map((pid) => {
+                    const cap = config.providerCaps?.[pid];
+                    if (!cap) return null;
+                    return (
+                      <div
+                        key={pid}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8FAFD] px-3 py-2 text-xs dark:bg-[#131314]"
+                      >
+                        <span className="w-16 font-semibold uppercase">{pid}</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="flex items-center gap-1">
+                            <span className="text-[10px] text-[#5F6368]">Day:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={cap.dailyRequests}
+                              onChange={(e) =>
+                                setConfig({
+                                  ...config,
+                                  providerCaps: {
+                                    ...config.providerCaps,
+                                    [pid]: {
+                                      ...cap,
+                                      dailyRequests: Number(e.target.value) || 100,
+                                    },
+                                  },
+                                })
+                              }
+                              className="w-20 rounded-lg border border-[#E3E3E3] bg-white px-2 py-0.5 text-xs dark:border-[#3C4043] dark:bg-[#1E1F20]"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-[10px] text-[#5F6368]">Week:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={cap.weeklyRequests}
+                              onChange={(e) =>
+                                setConfig({
+                                  ...config,
+                                  providerCaps: {
+                                    ...config.providerCaps,
+                                    [pid]: {
+                                      ...cap,
+                                      weeklyRequests: Number(e.target.value) || 1000,
+                                    },
+                                  },
+                                })
+                              }
+                              className="w-20 rounded-lg border border-[#E3E3E3] bg-white px-2 py-0.5 text-xs dark:border-[#3C4043] dark:bg-[#1E1F20]"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-[10px] text-[#5F6368]">Month:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={cap.monthlyRequests}
+                              onChange={(e) =>
+                                setConfig({
+                                  ...config,
+                                  providerCaps: {
+                                    ...config.providerCaps,
+                                    [pid]: {
+                                      ...cap,
+                                      monthlyRequests: Number(e.target.value) || 10000,
+                                    },
+                                  },
+                                })
+                              }
+                              className="w-20 rounded-lg border border-[#E3E3E3] bg-white px-2 py-0.5 text-xs dark:border-[#3C4043] dark:bg-[#1E1F20]"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Global System Prompt */}
             <div>
