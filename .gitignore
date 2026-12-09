@@ -11,5 +11,7 @@ dist/
 .env
 .env.*
 .dev.vars
+.kaggle/
+kaggle.json
 *.key
 *.pem

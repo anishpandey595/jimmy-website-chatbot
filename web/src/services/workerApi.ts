@@ -1,6 +1,7 @@
 import {
   WORKER_URL,
   type ApprovedUserRule,
+  type KaggleGpuStatusResponse,
   type ModelDefinition,
   type ProviderCapConfig,
   type ProviderId,
@@ -98,4 +99,40 @@ export async function discoverAdminKaggleModels(
   }
   const data = (await res.json()) as { models: string[] };
   return data.models || [];
+}
+
+export async function fetchKaggleStatus(token: string): Promise<KaggleGpuStatusResponse> {
+  const res = await workerFetch('/api/admin/kaggle/status', token);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Status check failed (${res.status})`);
+  }
+  return (await res.json()) as KaggleGpuStatusResponse;
+}
+
+export async function startKaggleGpu(
+  token: string,
+  modelId: string,
+  idleTimeoutMinutes: number
+): Promise<KaggleGpuStatusResponse> {
+  const res = await workerFetch('/api/admin/kaggle/start', token, {
+    method: 'POST',
+    body: JSON.stringify({ modelId, idleTimeoutMinutes }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to start GPU (${res.status})`);
+  }
+  return (await res.json()) as KaggleGpuStatusResponse;
+}
+
+export async function stopKaggleGpu(token: string): Promise<KaggleGpuStatusResponse> {
+  const res = await workerFetch('/api/admin/kaggle/stop', token, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to stop GPU (${res.status})`);
+  }
+  return (await res.json()) as KaggleGpuStatusResponse;
 }

@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   Cloud,
+  Cpu,
   KeyRound,
   Menu,
   Moon,
   PanelLeftOpen,
+  Square,
   SquarePen,
   Sun,
   WifiOff,
@@ -23,10 +25,11 @@ import { WelcomeScreen } from './components/WelcomeScreen';
 import { useAppState } from './hooks/useAppState';
 import { useTheme } from './hooks/useTheme';
 import { streamChatResponse } from './services/ai';
-import { fetchUsage } from './services/workerApi';
+import { fetchKaggleStatus, fetchUsage, stopKaggleGpu } from './services/workerApi';
 import {
   GOOGLE_CLIENT_ID,
   type Attachment,
+  type KaggleGpuStatusResponse,
   type Message,
   type ProviderUsageSnapshot,
 } from './types';
@@ -86,6 +89,9 @@ export function App() {
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [usageByProvider, setUsageByProvider] = useState<Record<string, ProviderUsageSnapshot>>({});
   const [lastTurnTokens, setLastTurnTokens] = useState<number>(0);
+  const [kaggleStatus, setKaggleStatus] = useState<KaggleGpuStatusResponse | null>(null);
+  const [stoppingKaggle, setStoppingKaggle] = useState(false);
+  const prevKaggleStateRef = useRef<string | null>(null);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -127,6 +133,37 @@ export function App() {
       .then((res) => setUsageByProvider(res.providers || {}))
       .catch(() => {});
   }, [googleToken, isApproved]);
+
+  useEffect(() => {
+    if (!isAdmin || !googleToken) {
+      setKaggleStatus(null);
+      prevKaggleStateRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    const poll = () => {
+      fetchKaggleStatus(googleToken)
+        .then((st) => {
+          if (cancelled) return;
+          setKaggleStatus(st);
+          if (
+            prevKaggleStateRef.current !== null &&
+            prevKaggleStateRef.current !== st.state &&
+            (st.state === 'online' || st.state === 'offline')
+          ) {
+            void refreshWorkerUser();
+          }
+          prevKaggleStateRef.current = st.state;
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isAdmin, googleToken, refreshWorkerUser]);
 
   const contextTokens = useMemo(() => {
     if (!activeChat) return 0;
@@ -443,6 +480,46 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            {isAdmin && kaggleStatus && kaggleStatus.state !== 'offline' && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1 text-[11px] font-medium dark:border-[#3C4043] dark:bg-[#1E1F20]">
+                <Cpu
+                  className={`h-3.5 w-3.5 ${
+                    kaggleStatus.state === 'online'
+                      ? 'text-emerald-500'
+                      : kaggleStatus.state === 'starting'
+                        ? 'animate-pulse text-amber-500'
+                        : 'animate-pulse text-rose-500'
+                  }`}
+                />
+                <span className="hidden sm:inline">
+                  {kaggleStatus.state === 'online'
+                    ? 'GPU Online'
+                    : kaggleStatus.state === 'starting'
+                      ? 'GPU Starting'
+                      : 'Stopping'}
+                </span>
+                {kaggleStatus.state !== 'stopping' && (
+                  <button
+                    type="button"
+                    disabled={stoppingKaggle}
+                    onClick={() => {
+                      if (!googleToken) return;
+                      setStoppingKaggle(true);
+                      stopKaggleGpu(googleToken)
+                        .then((st) => setKaggleStatus(st))
+                        .catch(() => {})
+                        .finally(() => setStoppingKaggle(false));
+                    }}
+                    title="1-click Stop Kaggle GPU"
+                    className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    <Square className="h-2.5 w-2.5" />
+                    <span>Stop</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             {!isOnline && (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400">
                 <WifiOff className="h-3.5 w-3.5" />

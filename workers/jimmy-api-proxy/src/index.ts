@@ -1,3 +1,5 @@
+import { generateKaggleGpuScript, sanitizeKaggleModelId } from './kaggleScript';
+
 export interface Env {
   JIMMY_KV: KVNamespace;
   ADMIN_EMAIL: string;
@@ -8,6 +10,9 @@ export interface Env {
   NVIDIA_API_KEY?: string;
   XAI_API_KEY?: string;
   ENCRYPTION_KEY?: string;
+  KAGGLE_USERNAME?: string;
+  KAGGLE_KEY?: string;
+  KAGGLE_WEBHOOK_SECRET?: string;
 }
 
 type ProviderId = 'gemini' | 'groq' | 'nvidia' | 'grok' | 'kaggle';
@@ -24,7 +29,24 @@ interface ApprovedUserRule {
   email: string;
   allowedModels: string[];
   dailyLimit: number;
+  allowKaggle?: boolean;
   note?: string;
+}
+
+type KaggleRuntimeState = 'offline' | 'starting' | 'online' | 'stopping';
+
+interface KaggleRuntimeInfo {
+  state: KaggleRuntimeState;
+  activeModelId: string;
+  tunnelUrl: string;
+  idleTimeoutMinutes: number;
+  startedAt?: number;
+  registeredAt?: number;
+  lastHeartbeat?: number;
+  lastActivity?: number;
+  stopRequested: boolean;
+  error?: string;
+  kernelSlug?: string;
 }
 
 interface ProviderCapConfig {
@@ -71,6 +93,8 @@ interface VerifiedUser {
 }
 
 const ADMIN_STATE_KV_KEY = 'admin:state:v2';
+const KAGGLE_RUNTIME_KV_KEY = 'kaggle:runtime:v1';
+const KAGGLE_HEARTBEAT_TTL_MS = 90_000;
 
 const DEFAULT_PROVIDER_CAPS: Record<ProviderId, ProviderCapConfig> = {
   gemini: {
@@ -207,6 +231,93 @@ export function validateExternalHttpsUrl(rawUrl: string): string {
     throw new Error('Blocked private/loopback/metadata host (SSRF protection).');
   }
   return rawUrl.trim().replace(/\/+$/, '');
+}
+
+export function validateKaggleTunnelUrl(rawUrl: string): string {
+  const safe = validateExternalHttpsUrl(rawUrl);
+  const parsed = new URL(safe);
+  const host = parsed.hostname.toLowerCase();
+  const isTryCloudflare = host.endsWith('.trycloudflare.com') && host !== 'api.trycloudflare.com';
+  const isNgrok = host.endsWith('.ngrok-free.app');
+  if (!isTryCloudflare && !isNgrok) {
+    throw new Error('Kaggle tunnel URL must be HTTPS *.trycloudflare.com or *.ngrok-free.app.');
+  }
+  return safe;
+}
+
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  if (!a || !b) return false;
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const va = new Uint8Array(ha);
+  const vb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  return diff === 0;
+}
+
+async function loadKaggleRuntime(env: Env): Promise<KaggleRuntimeInfo> {
+  const stored = await env.JIMMY_KV.get<KaggleRuntimeInfo>(KAGGLE_RUNTIME_KV_KEY, 'json');
+  return (
+    stored || {
+      state: 'offline',
+      activeModelId: '',
+      tunnelUrl: '',
+      idleTimeoutMinutes: 15,
+      stopRequested: false,
+    }
+  );
+}
+
+async function saveKaggleRuntime(env: Env, info: KaggleRuntimeInfo): Promise<void> {
+  await env.JIMMY_KV.put(KAGGLE_RUNTIME_KV_KEY, JSON.stringify(info));
+}
+
+function isKaggleOnlineAndFresh(runtime: KaggleRuntimeInfo, now = Date.now()): boolean {
+  if (runtime.state !== 'online') return false;
+  if (!runtime.tunnelUrl.trim()) return false;
+  if (!runtime.lastHeartbeat) return false;
+  return now - runtime.lastHeartbeat < KAGGLE_HEARTBEAT_TTL_MS;
+}
+
+function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) {
+  let effectiveState: KaggleRuntimeState = runtime.state;
+  let error = runtime.error;
+
+  if (runtime.state === 'online' && !isKaggleOnlineAndFresh(runtime, now)) {
+    effectiveState = 'offline';
+    error = error || 'Kaggle heartbeat timed out (>90s).';
+  } else if (runtime.state === 'starting' && runtime.startedAt && now - runtime.startedAt > 15 * 60_000) {
+    effectiveState = 'offline';
+    error = error || 'Kaggle startup timed out (>15m).';
+  }
+
+  const uptimeSeconds =
+    effectiveState === 'online' || effectiveState === 'starting' || effectiveState === 'stopping'
+      ? Math.max(0, Math.floor((now - (runtime.startedAt || runtime.registeredAt || now)) / 1000))
+      : 0;
+
+  const idleLimitSec = (runtime.idleTimeoutMinutes || 15) * 60;
+  const idleElapsedSec =
+    effectiveState === 'online'
+      ? Math.max(0, Math.floor((now - (runtime.lastActivity || runtime.registeredAt || now)) / 1000))
+      : 0;
+  const idleCountdownSeconds =
+    effectiveState === 'online' ? Math.max(0, idleLimitSec - idleElapsedSec) : 0;
+
+  return {
+    state: effectiveState,
+    activeModel: runtime.activeModelId || '',
+    uptimeSeconds,
+    idleCountdownSeconds,
+    idleTimeoutMinutes: runtime.idleTimeoutMinutes || 15,
+    lastHeartbeat: runtime.lastHeartbeat || null,
+    kernelSlug: runtime.kernelSlug || null,
+    error: error || null,
+  };
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -470,7 +581,8 @@ function isAdminUser(user: VerifiedUser, env: Env): boolean {
 async function getAllowedModelsForUser(
   user: VerifiedUser,
   state: StoredAdminState,
-  env: Env
+  env: Env,
+  runtime?: KaggleRuntimeInfo
 ): Promise<{ approved: boolean; dailyLimit: number; models: ModelInfo[] }> {
   const [geminiKey, groqKey, nvidiaKey, grokKey] = await Promise.all([
     resolveProviderKey('gemini', state, env),
@@ -483,9 +595,24 @@ async function getAllowedModelsForUser(
   if (groqKey) configuredProviders.add('groq');
   if (nvidiaKey) configuredProviders.add('nvidia');
   if (grokKey) configuredProviders.add('grok');
-  if (state.kaggleBaseUrl.trim()) configuredProviders.add('kaggle');
 
-  const enabledModels = state.models.filter(
+  const kaggleLive = runtime ? isKaggleOnlineAndFresh(runtime) : false;
+  if (kaggleLive) {
+    configuredProviders.add('kaggle');
+  }
+
+  const baseModels = [...state.models];
+  if (kaggleLive && runtime?.activeModelId && !baseModels.some((m) => m.id === runtime.activeModelId)) {
+    baseModels.push({
+      id: runtime.activeModelId,
+      name: `${runtime.activeModelId.split('/').pop() || runtime.activeModelId} (Kaggle GPU)`,
+      provider: 'kaggle',
+      badges: ['Reasoning', 'Code'],
+      enabled: true,
+    });
+  }
+
+  const enabledModels = baseModels.filter(
     (m) => m.enabled && configuredProviders.has(m.provider)
   );
   if (isAdminUser(user, env)) {
@@ -495,10 +622,12 @@ async function getAllowedModelsForUser(
   if (!rule) {
     return { approved: false, dailyLimit: 0, models: [] };
   }
-  const allowed =
-    rule.allowedModels.length === 0
-      ? enabledModels
-      : enabledModels.filter((m) => rule.allowedModels.includes(m.id));
+  const allowed = enabledModels.filter((m) => {
+    if (m.provider === 'kaggle' && !rule.allowKaggle) {
+      return false;
+    }
+    return rule.allowedModels.length === 0 || rule.allowedModels.includes(m.id);
+  });
   return {
     approved: true,
     dailyLimit: rule.dailyLimit || 100,
@@ -560,17 +689,122 @@ export default {
       );
     }
 
+    // Internal Kaggle GPU webhook routes (constant-time X-Kaggle-Secret verified)
+    if (url.pathname.startsWith('/api/internal/')) {
+      const providedSecret = request.headers.get('X-Kaggle-Secret') || '';
+      const expectedSecret = (env.KAGGLE_WEBHOOK_SECRET || '').trim();
+      const valid = await timingSafeEqualStr(providedSecret, expectedSecret);
+      if (!valid) {
+        return jsonResponse({ error: 'Forbidden: Invalid webhook secret.' }, 403, origin, env);
+      }
+
+      if (url.pathname === '/api/internal/kaggle-register' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          tunnelUrl?: string;
+          modelId?: string;
+          models?: string[];
+          idleTimeoutMinutes?: number;
+        };
+        let validatedUrl = '';
+        try {
+          validatedUrl = validateKaggleTunnelUrl(body.tunnelUrl || '');
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Invalid tunnel URL.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        const now = Date.now();
+        const runtime = await loadKaggleRuntime(env);
+        const activeModelId =
+          (typeof body.modelId === 'string' && body.modelId.trim()) ||
+          runtime.activeModelId ||
+          (Array.isArray(body.models) && body.models[0]) ||
+          '';
+
+        const updated: KaggleRuntimeInfo = {
+          ...runtime,
+          state: 'online',
+          tunnelUrl: validatedUrl,
+          activeModelId,
+          registeredAt: now,
+          lastHeartbeat: now,
+          lastActivity: now,
+          stopRequested: false,
+          error: undefined,
+        };
+        await saveKaggleRuntime(env, updated);
+
+        // Also sync state.kaggleBaseUrl for admin panel visibility
+        const state = await loadAdminState(env);
+        state.kaggleBaseUrl = validatedUrl;
+        await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
+
+        return jsonResponse({ ok: true, state: 'online', tunnelUrl: validatedUrl }, 200, origin, env);
+      }
+
+      if (url.pathname === '/api/internal/kaggle-heartbeat' && request.method === 'POST') {
+        const now = Date.now();
+        const runtime = await loadKaggleRuntime(env);
+        runtime.lastHeartbeat = now;
+        await saveKaggleRuntime(env, runtime);
+
+        const idleSeconds = Math.max(
+          0,
+          Math.floor((now - (runtime.lastActivity || runtime.registeredAt || now)) / 1000)
+        );
+        const idleTimeoutSeconds = (runtime.idleTimeoutMinutes || 15) * 60;
+        const shouldStop = runtime.stopRequested || runtime.state === 'stopping';
+
+        return jsonResponse(
+          {
+            status: shouldStop ? 'stop' : 'ok',
+            action: shouldStop ? 'stop' : 'ok',
+            stop: shouldStop,
+            idleSeconds,
+            idleTimeoutSeconds,
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      if (url.pathname === '/api/internal/kaggle-unregister' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { reason?: string };
+        const runtime = await loadKaggleRuntime(env);
+        const updated: KaggleRuntimeInfo = {
+          ...runtime,
+          state: 'offline',
+          tunnelUrl: '',
+          stopRequested: false,
+          error:
+            body.reason && /error|fatal|failed/i.test(body.reason) ? body.reason : undefined,
+        };
+        await saveKaggleRuntime(env, updated);
+        return jsonResponse({ ok: true, state: 'offline' }, 200, origin, env);
+      }
+
+      return jsonResponse({ error: 'Internal endpoint not found.' }, 404, origin, env);
+    }
+
     const user = await verifyGoogleToken(request, env);
     if (!user) {
       return jsonResponse({ error: 'Unauthorized: Valid Google Bearer token required.' }, 401, origin, env);
     }
 
     const admin = isAdminUser(user, env);
-    const state = await loadAdminState(env);
+    const [state, kaggleRuntime] = await Promise.all([
+      loadAdminState(env),
+      loadKaggleRuntime(env),
+    ]);
 
     // GET /api/me
     if (url.pathname === '/api/me' && request.method === 'GET') {
-      const access = await getAllowedModelsForUser(user, state, env);
+      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime);
       const { day } = getPeriodKeys();
       const userDay = await readBucket(env, `usage:user:${user.email}:day:${day}`);
       const resolvedDefault =
@@ -598,7 +832,7 @@ export default {
 
     // GET /api/usage
     if (url.pathname === '/api/usage' && request.method === 'GET') {
-      const access = await getAllowedModelsForUser(user, state, env);
+      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime);
       const activeProviders = Array.from(new Set(access.models.map((m) => m.provider)));
       const snapshots = await Promise.all(
         activeProviders.map((p) => buildUsageSnapshot(user.email, p, state, env))
@@ -690,6 +924,7 @@ export default {
               email,
               allowedModels: Array.isArray(u.allowedModels) ? u.allowedModels : [],
               dailyLimit: Math.max(1, Math.min(10000, Number(u.dailyLimit) || 100)),
+              allowKaggle: Boolean(u.allowKaggle),
               note: u.note,
             };
           }
@@ -776,12 +1011,119 @@ export default {
         }
       }
 
+      if (url.pathname === '/api/admin/kaggle/start' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          modelId?: string;
+          idleTimeoutMinutes?: number;
+        };
+        const kaggleUser = (env.KAGGLE_USERNAME || '').trim();
+        const kaggleKey = (env.KAGGLE_KEY || '').trim();
+        const webhookSecret = (env.KAGGLE_WEBHOOK_SECRET || '').trim();
+
+        if (!kaggleUser || !kaggleKey || !webhookSecret) {
+          return jsonResponse(
+            { error: 'Kaggle Worker secrets (KAGGLE_USERNAME, KAGGLE_KEY, KAGGLE_WEBHOOK_SECRET) are not configured.' },
+            500,
+            origin,
+            env
+          );
+        }
+
+        let safeModelId = 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M';
+        try {
+          if (typeof body.modelId === 'string' && body.modelId.trim()) {
+            safeModelId = sanitizeKaggleModelId(body.modelId);
+          }
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Invalid modelId.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        const idleTimeoutMinutes = Math.max(5, Math.min(115, Number(body.idleTimeoutMinutes) || 15));
+        const kernelSlug = `${kaggleUser}/jimmy-uncensored-gpu`;
+        const script = generateKaggleGpuScript({
+          modelId: safeModelId,
+          idleTimeoutMinutes,
+          webhookBaseUrl: url.origin,
+          webhookSecret,
+        });
+
+        const now = Date.now();
+        const nextRuntime: KaggleRuntimeInfo = {
+          state: 'starting',
+          activeModelId: safeModelId,
+          tunnelUrl: '',
+          idleTimeoutMinutes,
+          startedAt: now,
+          lastActivity: now,
+          stopRequested: false,
+          kernelSlug,
+          error: undefined,
+        };
+        await saveKaggleRuntime(env, nextRuntime);
+
+        const basicAuth = btoa(`${kaggleUser}:${kaggleKey}`);
+        const pushRes = await fetch('https://www.kaggle.com/api/v1/kernels/push', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Basic ${basicAuth}`,
+          },
+          body: JSON.stringify({
+            slug: kernelSlug,
+            newTitle: 'jimmy-uncensored-gpu',
+            text: script,
+            language: 'python',
+            kernelType: 'script',
+            isPrivate: true,
+            enableGpu: true,
+            enableInternet: true,
+            accelerator: 'NvidiaTeslaT4',
+            datasetDataSources: [],
+            competitionDataSources: [],
+            kernelDataSources: [],
+            categoryIds: [],
+          }),
+        });
+
+        if (!pushRes.ok) {
+          const errText = await pushRes.text().catch(() => '');
+          const failedMsg = `Kaggle push failed (HTTP ${pushRes.status}): ${errText.slice(0, 200)}`;
+          await saveKaggleRuntime(env, {
+            ...nextRuntime,
+            state: 'offline',
+            error: failedMsg,
+          });
+          return jsonResponse({ error: failedMsg }, 502, origin, env);
+        }
+
+        return jsonResponse(buildKaggleStatusPayload(nextRuntime, now), 200, origin, env);
+      }
+
+      if (url.pathname === '/api/admin/kaggle/stop' && request.method === 'POST') {
+        const updated: KaggleRuntimeInfo = {
+          ...kaggleRuntime,
+          state: kaggleRuntime.state === 'offline' ? 'offline' : 'stopping',
+          stopRequested: true,
+        };
+        await saveKaggleRuntime(env, updated);
+        return jsonResponse(buildKaggleStatusPayload(updated), 200, origin, env);
+      }
+
+      if (url.pathname === '/api/admin/kaggle/status' && request.method === 'GET') {
+        return jsonResponse(buildKaggleStatusPayload(kaggleRuntime), 200, origin, env);
+      }
+
       return jsonResponse({ error: 'Admin endpoint not found.' }, 404, origin, env);
     }
 
     // POST /api/chat — Hardened Streaming Proxy with Live Usage & Rate-Limit Tracking
     if (url.pathname === '/api/chat' && request.method === 'POST') {
-      const access = await getAllowedModelsForUser(user, state, env);
+      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime);
       if (!access.approved) {
         return jsonResponse(
           { error: 'Your account is not on the approved list. Use "My API Keys (BYOK)" mode.' },
@@ -852,7 +1194,16 @@ export default {
               ? 'https://integrate.api.nvidia.com/v1'
               : model.provider === 'grok'
                 ? 'https://api.x.ai/v1'
-                : validateExternalHttpsUrl(state.kaggleBaseUrl);
+                : validateKaggleTunnelUrl(kaggleRuntime.tunnelUrl || state.kaggleBaseUrl);
+
+        if (model.provider === 'kaggle') {
+          ctx.waitUntil(
+            saveKaggleRuntime(env, {
+              ...kaggleRuntime,
+              lastActivity: Date.now(),
+            })
+          );
+        }
 
         upstreamUrl = `${base}/chat/completions`;
         upstreamHeaders.Authorization = `Bearer ${apiKey}`;

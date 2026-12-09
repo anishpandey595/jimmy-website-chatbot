@@ -81,7 +81,21 @@ export interface ApprovedUserRule {
   email: string;
   allowedModels: string[];
   dailyLimit: number;
+  allowKaggle?: boolean;
   note?: string;
+}
+
+export type KaggleGpuState = 'offline' | 'starting' | 'online' | 'stopping';
+
+export interface KaggleGpuStatusResponse {
+  state: KaggleGpuState;
+  activeModel: string;
+  uptimeSeconds: number;
+  idleCountdownSeconds: number;
+  idleTimeoutMinutes: number;
+  lastHeartbeat: number | null;
+  kernelSlug: string | null;
+  error: string | null;
 }
 
 export interface ProviderCapConfig {
