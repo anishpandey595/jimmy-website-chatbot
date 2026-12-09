@@ -118,18 +118,19 @@ export interface ByokSettings {
 }
 
 export const DEFAULT_BYOK_MODELS: ModelDefinition[] = [
-  { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash (BYOK)', provider: 'gemini', badges: ['Fast', 'Vision', 'Audio', 'PDF'], enabled: true, source: 'byok' },
-  { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro (BYOK)', provider: 'gemini', badges: ['Reasoning', 'Vision', 'Audio', 'PDF'], enabled: true, source: 'byok' },
-  { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B (BYOK)', provider: 'groq', badges: ['Fast', 'Code'], enabled: true, source: 'byok' },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (BYOK)', provider: 'gemini', badges: ['Fast', 'Vision', 'Audio', 'PDF'], enabled: true, source: 'byok' },
+  { id: 'openai/gpt-oss-120b', name: 'GPT-OSS 120B (BYOK)', provider: 'groq', badges: ['Reasoning', 'Code'], enabled: true, source: 'byok' },
+  { id: 'openai/gpt-oss-20b', name: 'GPT-OSS 20B (BYOK)', provider: 'groq', badges: ['Fast', 'Code'], enabled: true, source: 'byok' },
+  { id: 'qwen/qwen3.8-27b', name: 'Qwen 3.8 27B (BYOK)', provider: 'groq', badges: ['Reasoning', 'Code'], enabled: true, source: 'byok' },
   { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra (BYOK)', provider: 'nvidia', badges: ['Reasoning', 'Code'], enabled: true, source: 'byok' },
-  { id: 'deepseek-ai/deepseek-r1', name: 'DeepSeek R1 (BYOK)', provider: 'nvidia', badges: ['Reasoning', 'Code'], enabled: true, source: 'byok' },
+  { id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', name: 'Nemotron 3.5 Super VL (BYOK)', provider: 'nvidia', badges: ['Vision', 'Reasoning'], enabled: true, source: 'byok' },
   { id: 'grok-3-mini', name: 'Grok 3 Mini (BYOK)', provider: 'grok', badges: ['Fast', 'Reasoning'], enabled: true, source: 'byok' },
   { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet (OpenRouter)', provider: 'openrouter', badges: ['Code', 'Reasoning'], enabled: true, source: 'byok' },
 ];
 
 export const DEFAULT_BYOK_SETTINGS: ByokSettings = {
   useByokMode: false,
-  selectedModelId: 'gemini-2.5-flash',
+  selectedModelId: 'gemini-3.5-flash-lite',
   sendOnEnter: true,
   autoSpeak: false,
   customSystemPrompt:

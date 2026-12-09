@@ -162,16 +162,27 @@ export function useAppState() {
         ? workerUser.models.map((m) => ({ ...m, source: 'admin' as const }))
         : [];
 
-    const byokModels: ModelDefinition[] = [
-      ...byokSettings.kaggleModels,
-      ...DEFAULT_BYOK_MODELS,
-    ];
-
     if (adminModels.length > 0 && !byokSettings.useByokMode) {
       return [...adminModels, ...byokSettings.kaggleModels];
     }
-    return byokModels;
-  }, [workerUser, byokSettings.useByokMode, byokSettings.kaggleModels]);
+
+    // In BYOK mode, only show models for providers where the user has entered a key
+    const configuredByok = DEFAULT_BYOK_MODELS.filter((m) => {
+      if (m.provider === 'gemini') return Boolean(byokSettings.keys.gemini.trim());
+      if (m.provider === 'groq') return Boolean(byokSettings.keys.groq.trim());
+      if (m.provider === 'nvidia') return Boolean(byokSettings.keys.nvidia.trim());
+      if (m.provider === 'grok') return Boolean(byokSettings.keys.grok.trim());
+      if (m.provider === 'openrouter') return Boolean(byokSettings.keys.openrouter.trim());
+      return false;
+    });
+
+    return [...configuredByok, ...byokSettings.kaggleModels];
+  }, [
+    workerUser,
+    byokSettings.useByokMode,
+    byokSettings.kaggleModels,
+    byokSettings.keys,
+  ]);
 
   const startNewChat = useCallback((folderId: string | null = null) => {
     if (folderId) {

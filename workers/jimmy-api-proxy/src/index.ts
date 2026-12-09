@@ -44,34 +44,22 @@ interface VerifiedUser {
   exp: number;
 }
 
-const ADMIN_STATE_KV_KEY = 'admin:state:v1';
+const ADMIN_STATE_KV_KEY = 'admin:state:v2';
 
 const DEFAULT_MODELS: ModelInfo[] = [
-  { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', provider: 'gemini', badges: ['Fast', 'Vision', 'Audio', 'PDF'], enabled: true },
-  { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', provider: 'gemini', badges: ['Reasoning', 'Vision', 'Audio', 'PDF'], enabled: true },
-  { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B Versatile', provider: 'groq', badges: ['Fast', 'Code', 'Reasoning'], enabled: true },
-  { id: 'llama-3.1-8b-instant', name: 'Llama 3.1 8B Instant', provider: 'groq', badges: ['Fast'], enabled: true },
-  { id: 'meta-llama/llama-4-scout-17b-16e-instruct', name: 'Llama 4 Scout 17B', provider: 'groq', badges: ['Fast', 'Vision'], enabled: true },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', provider: 'gemini', badges: ['Fast', 'Vision', 'Audio', 'PDF'], enabled: true },
+  { id: 'openai/gpt-oss-120b', name: 'GPT-OSS 120B', provider: 'groq', badges: ['Reasoning', 'Code'], enabled: true },
+  { id: 'openai/gpt-oss-20b', name: 'GPT-OSS 20B', provider: 'groq', badges: ['Fast', 'Code'], enabled: true },
+  { id: 'qwen/qwen3.8-27b', name: 'Qwen 3.8 27B', provider: 'groq', badges: ['Reasoning', 'Code'], enabled: true },
   { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B', provider: 'nvidia', badges: ['Reasoning', 'Code'], enabled: true },
-  { id: 'moonshotai/kimi-k2.5', name: 'Kimi K2.5', provider: 'nvidia', badges: ['Reasoning', 'Vision'], enabled: true },
-  { id: 'deepseek-ai/deepseek-r1', name: 'DeepSeek R1', provider: 'nvidia', badges: ['Reasoning', 'Code'], enabled: true },
-  { id: 'grok-3', name: 'Grok 3', provider: 'grok', badges: ['Reasoning', 'Code'], enabled: true },
-  { id: 'grok-3-mini', name: 'Grok 3 Mini', provider: 'grok', badges: ['Fast', 'Reasoning'], enabled: true },
-  { id: 'grok-2-vision-1212', name: 'Grok 2 Vision', provider: 'grok', badges: ['Vision'], enabled: true },
-  {
-    id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
-    name: 'Kaggle Dual-T4 32B',
-    provider: 'kaggle',
-    badges: ['Code', 'Reasoning'],
-    enabled: true,
-  },
+  { id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', name: 'Nemotron 3.5 Super VL', provider: 'nvidia', badges: ['Vision', 'Reasoning'], enabled: true },
 ];
 
 const DEFAULT_ADMIN_STATE: StoredAdminState = {
-  defaultModelId: 'gemini-2.5-flash',
+  defaultModelId: 'gemini-3.5-flash-lite',
   globalSystemPrompt:
     'You are Jimmy, a helpful, accurate, and concise AI assistant. Use clean Markdown, LaTeX math ($...$ / $$...$$), and fenced code blocks when helpful.',
-  kaggleBaseUrl: 'https://trunk-scripts-benchmark-bulletin.trycloudflare.com/v1',
+  kaggleBaseUrl: '',
   encryptedKeys: {},
   models: DEFAULT_MODELS,
   approvedUsers: {},
@@ -315,12 +303,28 @@ function isAdminUser(user: VerifiedUser, env: Env): boolean {
   return user.email.toLowerCase() === adminEmail;
 }
 
-function getAllowedModelsForUser(
+async function getAllowedModelsForUser(
   user: VerifiedUser,
   state: StoredAdminState,
   env: Env
-): { approved: boolean; dailyLimit: number; models: ModelInfo[] } {
-  const enabledModels = state.models.filter((m) => m.enabled);
+): Promise<{ approved: boolean; dailyLimit: number; models: ModelInfo[] }> {
+  // Only expose models whose provider is actually configured
+  const [geminiKey, groqKey, nvidiaKey, grokKey] = await Promise.all([
+    resolveProviderKey('gemini', state, env),
+    resolveProviderKey('groq', state, env),
+    resolveProviderKey('nvidia', state, env),
+    resolveProviderKey('grok', state, env),
+  ]);
+  const configuredProviders = new Set<ProviderId>();
+  if (geminiKey) configuredProviders.add('gemini');
+  if (groqKey) configuredProviders.add('groq');
+  if (nvidiaKey) configuredProviders.add('nvidia');
+  if (grokKey) configuredProviders.add('grok');
+  if (state.kaggleBaseUrl.trim()) configuredProviders.add('kaggle');
+
+  const enabledModels = state.models.filter(
+    (m) => m.enabled && configuredProviders.has(m.provider)
+  );
   if (isAdminUser(user, env)) {
     return { approved: true, dailyLimit: 10000, models: enabledModels };
   }
@@ -378,9 +382,13 @@ export default {
 
     // GET /api/me
     if (url.pathname === '/api/me' && request.method === 'GET') {
-      const access = getAllowedModelsForUser(user, state, env);
+      const access = await getAllowedModelsForUser(user, state, env);
       const today = new Date().toISOString().slice(0, 10);
       const usedToday = Number((await env.JIMMY_KV.get(`quota:${user.email}:${today}`)) || '0');
+      const resolvedDefault =
+        access.models.find((m) => m.id === state.defaultModelId)?.id ||
+        access.models[0]?.id ||
+        '';
       return jsonResponse(
         {
           email: user.email,
@@ -391,7 +399,7 @@ export default {
           dailyLimit: access.dailyLimit,
           usedToday,
           models: access.models,
-          defaultModelId: state.defaultModelId,
+          defaultModelId: resolvedDefault,
           globalSystemPrompt: state.globalSystemPrompt,
         },
         200,
@@ -557,7 +565,7 @@ export default {
 
     // POST /api/chat — Hardened Streaming Proxy
     if (url.pathname === '/api/chat' && request.method === 'POST') {
-      const access = getAllowedModelsForUser(user, state, env);
+      const access = await getAllowedModelsForUser(user, state, env);
       if (!access.approved) {
         return jsonResponse(
           { error: 'Your account is not on the approved list. Use "My API Keys (BYOK)" mode.' },
