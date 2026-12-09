@@ -1,12 +1,15 @@
 import {
+  GOOGLE_CLIENT_ID,
   WORKER_URL,
   type ByokSettings,
   type ChatUsageMeta,
   type Message,
   type ModelDefinition,
 } from '../types';
+import { clearDriveToken, ensureValidGoogleToken } from './googleDrive';
 
 export interface StreamCallbacks {
+  onStatus?: (status: string | null) => void;
   onChunk: (content: string, reasoning?: string) => void;
   onDone: (content: string, reasoning?: string, meta?: ChatUsageMeta) => void;
   onError: (error: Error) => void;
@@ -110,16 +113,19 @@ async function consumeSSE(
             ?.map((p: { text?: string }) => p.text || '')
             .join('');
           if (text) {
+            if (!content && !reasoning) callbacks.onStatus?.(null);
             content += text;
             callbacks.onChunk(content, reasoning || undefined);
           }
         } else {
           const delta = parsed?.choices?.[0]?.delta;
           if (typeof delta?.reasoning_content === 'string') {
+            if (!content && !reasoning) callbacks.onStatus?.(null);
             reasoning += delta.reasoning_content;
             callbacks.onChunk(content, reasoning);
           }
           if (typeof delta?.content === 'string') {
+            if (!content && !reasoning) callbacks.onStatus?.(null);
             content += delta.content;
             callbacks.onChunk(content, reasoning || undefined);
           }
@@ -152,27 +158,58 @@ export async function streamChatResponse(
         throw new Error('Please Sign in with Google to use Jimmy AI hosted models.');
       }
 
+      if (model.provider === 'kaggle') {
+        callbacks.onStatus?.('Warming up GPU VRAM (~10-15s)...');
+      }
+
+      let activeToken = googleToken;
+      if (GOOGLE_CLIENT_ID) {
+        try {
+          activeToken = await ensureValidGoogleToken(GOOGLE_CLIENT_ID);
+        } catch {
+          // Use existing token if silent refresh throws; 401 handler below will catch if invalid
+        }
+      }
+
       const isGemini = model.provider === 'gemini';
-      const res = await fetch(`${WORKER_URL}/api/chat`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${googleToken}`,
-        },
-        body: JSON.stringify(
-          isGemini
-            ? {
-                modelId: model.id,
-                systemPrompt: globalSystemPrompt,
-                geminiContents: buildGeminiContents(history),
-              }
-            : {
-                modelId: model.id,
-                messages: buildOpenAIMessages(history, globalSystemPrompt),
-              }
-        ),
-        signal,
-      });
+      const requestBody = JSON.stringify(
+        isGemini
+          ? {
+              modelId: model.id,
+              systemPrompt: globalSystemPrompt,
+              geminiContents: buildGeminiContents(history),
+            }
+          : {
+              modelId: model.id,
+              messages: buildOpenAIMessages(history, globalSystemPrompt),
+            }
+      );
+
+      const doChatFetch = (tok: string) =>
+        fetch(`${WORKER_URL}/api/chat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tok}`,
+          },
+          body: requestBody,
+          signal,
+        });
+
+      let res = await doChatFetch(activeToken);
+
+      if (res.status === 401 && GOOGLE_CLIENT_ID) {
+        clearDriveToken(false);
+        const refreshed = await ensureValidGoogleToken(GOOGLE_CLIENT_ID, true);
+        res = await doChatFetch(refreshed);
+      }
+
+      if ((res.status === 502 || res.status === 503) && !signal.aborted) {
+        await new Promise((r) => setTimeout(r, 350));
+        if (!signal.aborted) {
+          res = await doChatFetch(activeToken);
+        }
+      }
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));

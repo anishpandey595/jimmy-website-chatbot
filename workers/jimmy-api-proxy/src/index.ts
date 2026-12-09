@@ -13,6 +13,7 @@ export interface Env {
   KAGGLE_USERNAME?: string;
   KAGGLE_KEY?: string;
   KAGGLE_WEBHOOK_SECRET?: string;
+  KAGGLE_REGISTER_TOKEN?: string;
 }
 
 type ProviderId = 'gemini' | 'groq' | 'nvidia' | 'grok' | 'kaggle';
@@ -39,6 +40,8 @@ type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
 interface KaggleRuntimeInfo {
   state: KaggleRuntimeState;
   acceleratorTier?: KaggleAcceleratorTier;
+  gpuTier?: KaggleAcceleratorTier;
+  notebookSlug?: string;
   activeModelId: string;
   activeModels?: string[];
   tunnelUrl: string;
@@ -317,7 +320,10 @@ function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) 
 
   return {
     state: effectiveState,
-    acceleratorTier: runtime.acceleratorTier || 'single-t4',
+    status: effectiveState,
+    acceleratorTier: runtime.acceleratorTier || runtime.gpuTier || 'single-t4',
+    gpuTier: runtime.gpuTier || runtime.acceleratorTier || 'single-t4',
+    notebookSlug: runtime.notebookSlug || runtime.kernelSlug || null,
     activeModel: runtime.activeModelId || '',
     uptimeSeconds,
     idleCountdownSeconds,
@@ -713,9 +719,14 @@ export default {
     if (url.pathname.startsWith('/api/internal/')) {
       const providedSecret = request.headers.get('X-Kaggle-Secret') || '';
       const expectedSecret = (env.KAGGLE_WEBHOOK_SECRET || '').trim();
-      const valid = await timingSafeEqualStr(providedSecret, expectedSecret);
-      if (!valid) {
-        return jsonResponse({ error: 'Forbidden: Invalid webhook secret.' }, 403, origin, env);
+      const providedRegToken = request.headers.get('X-Kaggle-Register-Token') || '';
+      const expectedRegToken = (env.KAGGLE_REGISTER_TOKEN || '').trim();
+
+      const validSecret = expectedSecret ? await timingSafeEqualStr(providedSecret, expectedSecret) : false;
+      const validRegToken = expectedRegToken ? await timingSafeEqualStr(providedRegToken, expectedRegToken) : false;
+
+      if (!validSecret && !validRegToken) {
+        return jsonResponse({ error: 'Forbidden: Invalid webhook or register token.' }, 403, origin, env);
       }
 
       if (url.pathname === '/api/internal/kaggle-register' && request.method === 'POST') {
@@ -725,6 +736,8 @@ export default {
           models?: string[];
           idleTimeoutMinutes?: number;
           runToken?: string;
+          notebookSlug?: string;
+          gpuTier?: KaggleAcceleratorTier;
         };
         let validatedUrl = '';
         try {
@@ -789,9 +802,26 @@ export default {
             ? Math.min(115, Math.floor(body.idleTimeoutMinutes))
             : runtime.idleTimeoutMinutes || 15;
 
+        const notebookSlug =
+          typeof body.notebookSlug === 'string' && body.notebookSlug.trim()
+            ? body.notebookSlug.trim()
+            : runtime.notebookSlug || 'jimmy-uncensored-gpu';
+        const gpuTier: KaggleAcceleratorTier =
+          body.gpuTier === 'dual-t4' ||
+          notebookSlug === 'notebookcb51bda80e' ||
+          activeModelId.includes('32B')
+            ? 'dual-t4'
+            : 'single-t4';
+
         const updated: KaggleRuntimeInfo = {
           ...runtime,
           state: 'online',
+          acceleratorTier: gpuTier,
+          gpuTier,
+          notebookSlug,
+          kernelSlug: notebookSlug.includes('/')
+            ? notebookSlug
+            : `${env.KAGGLE_USERNAME || 'anishpandey595'}/${notebookSlug}`,
           tunnelUrl: validatedUrl,
           activeModelId: activeModelId || activeModels[0] || '',
           activeModels,
@@ -802,7 +832,11 @@ export default {
           lastActivity: now,
           stopRequested: false,
           activeRunToken: incomingToken || '',
-          stage: incomingToken ? 'Online' : 'Online (Manual Run)',
+          stage: incomingToken
+            ? 'Online'
+            : gpuTier === 'dual-t4'
+              ? 'Online (32B Dual-T4)'
+              : 'Online (Manual Run)',
           kaggleKernelStatus: 'running',
           error: undefined,
         };
@@ -814,7 +848,15 @@ export default {
         await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
 
         return jsonResponse(
-          { ok: true, state: 'online', tunnelUrl: validatedUrl, models: activeModels },
+          {
+            ok: true,
+            status: 'online',
+            state: 'online',
+            notebookSlug,
+            gpuTier,
+            tunnelUrl: validatedUrl,
+            models: activeModels,
+          },
           200,
           origin,
           env
@@ -854,6 +896,8 @@ export default {
           runToken?: string;
           tunnelUrl?: string;
           modelId?: string;
+          notebookSlug?: string;
+          gpuTier?: KaggleAcceleratorTier;
         };
         const now = Date.now();
         const runtime = await loadKaggleRuntime(env);
@@ -889,6 +933,13 @@ export default {
         }
         if (typeof body.modelId === 'string' && body.modelId.trim() && !runtime.activeModelId) {
           runtime.activeModelId = body.modelId.trim();
+        }
+        if (typeof body.notebookSlug === 'string' && body.notebookSlug.trim()) {
+          runtime.notebookSlug = body.notebookSlug.trim();
+        }
+        if (body.gpuTier === 'dual-t4' || body.gpuTier === 'single-t4') {
+          runtime.gpuTier = body.gpuTier;
+          runtime.acceleratorTier = body.gpuTier;
         }
         runtime.lastHeartbeat = now;
         await saveKaggleRuntime(env, runtime);
@@ -1242,6 +1293,7 @@ export default {
           webhookBaseUrl: url.origin,
           webhookSecret,
           runToken,
+          gpuTier: acceleratorTier,
         });
 
         const machineShape = acceleratorTier === 'dual-t4' ? 'GPU_T4_X2' : 'NvidiaTeslaT4';
@@ -1250,6 +1302,8 @@ export default {
         const nextRuntime: KaggleRuntimeInfo = {
           state: 'starting',
           acceleratorTier,
+          gpuTier: acceleratorTier,
+          notebookSlug: 'jimmy-uncensored-gpu',
           activeModelId: safeModelId,
           tunnelUrl: '',
           idleTimeoutMinutes,
@@ -1316,7 +1370,11 @@ export default {
 
       if (url.pathname === '/api/admin/kaggle/status' && request.method === 'GET') {
         let current = kaggleRuntime;
-        // Never overwrite an online session with "starting" / "Starting Container"
+        // Once status="online" is registered by either notebook, Kaggle's external "running" status
+        // MUST NEVER overwrite it back to "Starting Container".
+        if (current.state === 'online' && isKaggleOnlineAndFresh(current)) {
+          return jsonResponse(buildKaggleStatusPayload(current), 200, origin, env);
+        }
         if (
           (current.state === 'starting' || current.state === 'stopping') &&
           env.KAGGLE_USERNAME &&
@@ -1572,11 +1630,20 @@ export default {
         });
       }
 
-      const upstreamRes = await fetch(upstreamUrl, {
+      let upstreamRes = await fetch(upstreamUrl, {
         method: 'POST',
         headers: upstreamHeaders,
         body: upstreamBody,
       });
+
+      if (upstreamRes.status === 502 || upstreamRes.status === 503) {
+        await new Promise((r) => setTimeout(r, 250));
+        upstreamRes = await fetch(upstreamUrl, {
+          method: 'POST',
+          headers: upstreamHeaders,
+          body: upstreamBody,
+        });
+      }
 
       const liveSnapshot = parseRateLimitHeaders(upstreamRes.headers, upstreamRes.status === 429);
       if (liveSnapshot) {
@@ -1673,7 +1740,8 @@ export default {
         status: 200,
         headers: {
           'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache',
+          'Cache-Control': 'no-cache, no-transform',
+          'X-Accel-Buffering': 'no',
           ...securityHeaders(origin, env),
         },
       });

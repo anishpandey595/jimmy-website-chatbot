@@ -4,6 +4,7 @@ export interface KaggleScriptConfig {
   webhookBaseUrl: string;
   webhookSecret: string;
   runToken?: string;
+  gpuTier?: 'single-t4' | 'dual-t4';
 }
 
 export function sanitizeKaggleModelId(modelId: string): string {
@@ -24,6 +25,7 @@ export function generateKaggleGpuScript(config: KaggleScriptConfig): string {
   const safeIdleMinutes = Math.max(5, Math.min(115, Math.floor(config.idleTimeoutMinutes || 15)));
   const safeWebhookBase = config.webhookBaseUrl.trim().replace(/\/+$/, '');
   const safeRunToken = (config.runToken || '').trim();
+  const safeGpuTier = config.gpuTier === 'dual-t4' ? 'dual-t4' : 'single-t4';
 
   return `#!/usr/bin/env python3
 """
@@ -51,6 +53,8 @@ HEARTBEAT_INTERVAL_SECONDS = 30
 WEBHOOK_BASE_URL = ${JSON.stringify(safeWebhookBase)}
 WEBHOOK_SECRET = ${JSON.stringify(config.webhookSecret)}
 RUN_TOKEN = ${JSON.stringify(safeRunToken)}
+GPU_TIER = ${JSON.stringify(safeGpuTier)}
+NOTEBOOK_SLUG = "jimmy-uncensored-gpu"
 
 TUNNEL_REGEX = re.compile(r"https://(?!api\\.)[a-z0-9-]+-[a-z0-9-]+\\.trycloudflare\\.com")
 
@@ -269,6 +273,8 @@ def main() -> None:
             "models": pulled_models,
             "idleTimeoutMinutes": IDLE_TIMEOUT_MINUTES,
             "runToken": RUN_TOKEN,
+            "notebookSlug": NOTEBOOK_SLUG,
+            "gpuTier": GPU_TIER,
         }
         reg_res = post_webhook("/api/internal/kaggle-register", reg_payload)
         if reg_res.get("stop") is True or reg_res.get("action") == "stop":
@@ -291,7 +297,13 @@ def main() -> None:
             try:
                 hb = post_webhook(
                     "/api/internal/kaggle-heartbeat",
-                    {"modelId": MODEL_ID, "runToken": RUN_TOKEN, "uptimeSeconds": int(elapsed)},
+                    {
+                        "modelId": MODEL_ID,
+                        "runToken": RUN_TOKEN,
+                        "notebookSlug": NOTEBOOK_SLUG,
+                        "gpuTier": GPU_TIER,
+                        "uptimeSeconds": int(elapsed),
+                    },
                 )
                 action = hb.get("action") or hb.get("status")
                 idle_sec = float(hb.get("idleSeconds", 0))

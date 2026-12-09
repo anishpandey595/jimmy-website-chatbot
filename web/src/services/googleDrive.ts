@@ -1,18 +1,30 @@
-import type { DriveBackupPayload, UserProfile } from '../types';
+import {
+  DEFAULT_BYOK_SETTINGS,
+  GOOGLE_CLIENT_ID,
+  type DriveBackupPayload,
+  type UserProfile,
+} from '../types';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid profile email';
 const BACKUP_FOLDER_NAME = 'Jimmy_AI_Backups';
 const BACKUP_FILE_NAME = 'jimmy_ai_backup.json';
 const TOKEN_STORAGE_KEY = 'jimmy_gdrive_token';
+const REFRESH_BUFFER_SEC = 180; // Refresh 3 minutes before expiry
 
 interface GisTokenResponse {
   access_token?: string;
-  expires_in?: number;
+  expires_in?: number | string;
   error?: string;
+  error_description?: string;
 }
 
 interface GisClient {
   requestAccessToken: (opts?: { prompt?: string }) => void;
+}
+
+interface StoredTokenRecord {
+  token: string;
+  tokenExpiresAt: number;
 }
 
 declare global {
@@ -24,6 +36,7 @@ declare global {
             client_id: string;
             scope: string;
             callback: (resp: GisTokenResponse) => void;
+            error_callback?: (err: { type?: string; message?: string }) => void;
           }) => GisClient;
           revoke: (token: string, cb?: () => void) => void;
         };
@@ -32,7 +45,16 @@ declare global {
   }
 }
 
+export class GoogleSessionExpiredError extends Error {
+  requiresInteraction = true;
+  constructor(message = 'Google session expired. Please reconnect Google.') {
+    super(message);
+    this.name = 'GoogleSessionExpiredError';
+  }
+}
+
 let gisScriptPromise: Promise<void> | null = null;
+let inflightRefreshPromise: Promise<string> | null = null;
 
 function loadGisScript(): Promise<void> {
   if (window.google?.accounts?.oauth2) return Promise.resolve();
@@ -50,42 +72,165 @@ function loadGisScript(): Promise<void> {
   return gisScriptPromise;
 }
 
-export function getSavedDriveToken(): string | null {
+function readStoredTokenRecord(): StoredTokenRecord | null {
   try {
     const raw = sessionStorage.getItem(TOKEN_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { token: string; expiresAt: number };
-    if (Date.now() < parsed.expiresAt - 30_000) {
-      return parsed.token;
-    }
-    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    return null;
+    const parsed = JSON.parse(raw) as {
+      token?: string;
+      tokenExpiresAt?: number;
+      expiresAt?: number;
+    };
+    if (!parsed.token) return null;
+    const expiresAt = Number(parsed.tokenExpiresAt ?? parsed.expiresAt ?? 0);
+    return { token: parsed.token, tokenExpiresAt: expiresAt };
   } catch {
     return null;
   }
 }
 
-function saveDriveToken(token: string, expiresInSec = 3500) {
+export function getTokenExpiresAt(): number | null {
+  return readStoredTokenRecord()?.tokenExpiresAt ?? null;
+}
+
+export function getSavedDriveToken(): string | null {
+  const rec = readStoredTokenRecord();
+  if (!rec) return null;
+  if (Date.now() < rec.tokenExpiresAt) {
+    return rec.token;
+  }
+  return null;
+}
+
+function saveDriveToken(token: string, expiresInSec?: number | string): number {
+  const ttlSec = Math.max(60, Number(expiresInSec || 3600));
+  const tokenExpiresAt = Date.now() + Math.max(30, ttlSec - REFRESH_BUFFER_SEC) * 1000;
   try {
     sessionStorage.setItem(
       TOKEN_STORAGE_KEY,
-      JSON.stringify({ token, expiresAt: Date.now() + expiresInSec * 1000 })
+      JSON.stringify({ token, tokenExpiresAt })
     );
   } catch {
-    // Ignore
+    // Ignore storage quota errors
   }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('jimmy:google-token-refreshed', { detail: { token, tokenExpiresAt } })
+    );
+  }
+  return tokenExpiresAt;
 }
 
-export function clearDriveToken() {
-  const token = getSavedDriveToken();
-  if (token && window.google?.accounts?.oauth2) {
-    window.google.accounts.oauth2.revoke(token);
+export function clearDriveToken(revokeRemote = true) {
+  const rec = readStoredTokenRecord();
+  if (revokeRemote && rec?.token && window.google?.accounts?.oauth2) {
+    try {
+      window.google.accounts.oauth2.revoke(rec.token);
+    } catch {
+      // Ignore revoke errors
+    }
   }
   try {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
     // Ignore
   }
+}
+
+async function requestGisToken(clientId: string, prompt: '' | 'consent'): Promise<string> {
+  await loadGisScript();
+  const oauth2 = window.google?.accounts?.oauth2;
+  if (!oauth2) {
+    throw new Error('Google OAuth2 client unavailable.');
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(
+        new GoogleSessionExpiredError('Session expired — please reconnect Google.')
+      );
+    }, 10_000);
+
+    const finishError = (msg: string, isSilent: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      if (isSilent) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('jimmy:google-session-expired'));
+        }
+        reject(new GoogleSessionExpiredError(msg));
+      } else {
+        reject(new Error(msg));
+      }
+    };
+
+    const client = oauth2.initTokenClient({
+      client_id: clientId.trim(),
+      scope: DRIVE_SCOPE,
+      callback: (resp) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        if (resp.error || !resp.access_token) {
+          const msg =
+            resp.error_description ||
+            resp.error ||
+            'Google authorization requires interaction.';
+          if (prompt === '') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('jimmy:google-session-expired'));
+            }
+            reject(new GoogleSessionExpiredError(msg));
+          } else {
+            reject(new Error(msg));
+          }
+          return;
+        }
+        saveDriveToken(resp.access_token, resp.expires_in);
+        resolve(resp.access_token);
+      },
+      error_callback: (err) => {
+        finishError(err?.message || 'Google OAuth popup error.', prompt === '');
+      },
+    });
+
+    client.requestAccessToken({ prompt });
+  });
+}
+
+/**
+ * Ensures a valid Google OAuth token is available.
+ * Silently refreshes via GIS `tokenClient.requestAccessToken({ prompt: "" })`
+ * 3 minutes before expiry (or when `forceRefresh` is true).
+ */
+export async function ensureValidGoogleToken(
+  clientId = GOOGLE_CLIENT_ID,
+  forceRefresh = false
+): Promise<string> {
+  const cid = clientId.trim();
+  if (!cid) {
+    throw new Error(
+      'Google OAuth Client ID is not configured. Add it in User Settings or Admin Panel.'
+    );
+  }
+
+  if (!forceRefresh) {
+    const valid = getSavedDriveToken();
+    if (valid) return valid;
+  }
+
+  if (inflightRefreshPromise) {
+    return inflightRefreshPromise;
+  }
+
+  inflightRefreshPromise = requestGisToken(cid, '').finally(() => {
+    inflightRefreshPromise = null;
+  });
+  return inflightRefreshPromise;
 }
 
 export async function authorizeGoogleDrive(clientId: string, interactive = true): Promise<string> {
@@ -98,33 +243,27 @@ export async function authorizeGoogleDrive(clientId: string, interactive = true)
   const existing = getSavedDriveToken();
   if (existing) return existing;
 
-  await loadGisScript();
-  const oauth2 = window.google?.accounts?.oauth2;
-  if (!oauth2) {
-    throw new Error('Google OAuth2 client unavailable.');
+  if (!interactive) {
+    return ensureValidGoogleToken(clientId, true);
   }
 
-  return new Promise((resolve, reject) => {
-    const client = oauth2.initTokenClient({
-      client_id: clientId.trim(),
-      scope: DRIVE_SCOPE,
-      callback: (resp) => {
-        if (resp.error || !resp.access_token) {
-          reject(new Error(resp.error || 'Google Drive authorization was cancelled.'));
-          return;
-        }
-        saveDriveToken(resp.access_token, resp.expires_in);
-        resolve(resp.access_token);
-      },
-    });
-    client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
-  });
+  // Try silent refresh first if user previously had a token, otherwise interactive consent
+  const hadPrevious = Boolean(readStoredTokenRecord());
+  if (hadPrevious) {
+    try {
+      return await ensureValidGoogleToken(clientId, true);
+    } catch {
+      // Fall through to interactive consent
+    }
+  }
+
+  return requestGisToken(clientId.trim(), 'consent');
 }
 
 export async function signInWithGoogle(
   clientId: string
 ): Promise<{ token: string; profile: UserProfile }> {
-  const token = await authorizeGoogleDrive(clientId, true);
+  const token = await requestGisToken(clientId.trim(), 'consent');
   try {
     const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${token}` },
@@ -154,7 +293,13 @@ export async function signInWithGoogle(
   };
 }
 
-async function driveFetch(url: string, token: string, init?: RequestInit): Promise<Response> {
+async function driveFetch(
+  url: string,
+  token: string,
+  clientId: string,
+  init?: RequestInit,
+  retried = false
+): Promise<Response> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -162,20 +307,29 @@ async function driveFetch(url: string, token: string, init?: RequestInit): Promi
       ...(init?.headers || {}),
     },
   });
+  if (res.status === 401 && !retried) {
+    clearDriveToken(false);
+    const refreshed = await ensureValidGoogleToken(clientId, true);
+    return driveFetch(url, refreshed, clientId, init, true);
+  }
   if (res.status === 401) {
-    clearDriveToken();
-    throw new Error('Google Drive session expired. Please click Sync again to re-authorize.');
+    clearDriveToken(false);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('jimmy:google-session-expired'));
+    }
+    throw new GoogleSessionExpiredError('Google Drive session expired. Please reconnect Google.');
   }
   return res;
 }
 
-async function ensureBackupFolder(token: string): Promise<string> {
+async function ensureBackupFolder(token: string, clientId: string): Promise<string> {
   const q = encodeURIComponent(
     `name='${BACKUP_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
   );
   const listRes = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`,
-    token
+    token,
+    clientId
   );
   if (!listRes.ok) {
     throw new Error(`Drive folder lookup failed (${listRes.status})`);
@@ -185,14 +339,19 @@ async function ensureBackupFolder(token: string): Promise<string> {
     return data.files[0].id;
   }
 
-  const createRes = await driveFetch('https://www.googleapis.com/drive/v3/files', token, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name: BACKUP_FOLDER_NAME,
-      mimeType: 'application/vnd.google-apps.folder',
-    }),
-  });
+  const createRes = await driveFetch(
+    'https://www.googleapis.com/drive/v3/files',
+    token,
+    clientId,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: BACKUP_FOLDER_NAME,
+        mimeType: 'application/vnd.google-apps.folder',
+      }),
+    }
+  );
   if (!createRes.ok) {
     throw new Error(`Could not create ${BACKUP_FOLDER_NAME} folder (${createRes.status})`);
   }
@@ -200,13 +359,18 @@ async function ensureBackupFolder(token: string): Promise<string> {
   return created.id;
 }
 
-async function findBackupFileId(token: string, folderId: string): Promise<string | null> {
+async function findBackupFileId(
+  token: string,
+  clientId: string,
+  folderId: string
+): Promise<string | null> {
   const q = encodeURIComponent(
     `name='${BACKUP_FILE_NAME}' and '${folderId}' in parents and trashed=false`
   );
   const res = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,modifiedTime)`,
-    token
+    token,
+    clientId
   );
   if (!res.ok) return null;
   const data = (await res.json()) as { files?: Array<{ id: string }> };
@@ -217,9 +381,11 @@ export async function syncBackupToDrive(
   clientId: string,
   payload: DriveBackupPayload
 ): Promise<number> {
-  const token = await authorizeGoogleDrive(clientId, true);
-  const folderId = await ensureBackupFolder(token);
-  const existingFileId = await findBackupFileId(token, folderId);
+  const token = await ensureValidGoogleToken(clientId).catch(() =>
+    authorizeGoogleDrive(clientId, true)
+  );
+  const folderId = await ensureBackupFolder(token, clientId);
+  const existingFileId = await findBackupFileId(token, clientId, folderId);
 
   const metadata = existingFileId
     ? { name: BACKUP_FILE_NAME }
@@ -242,7 +408,7 @@ export async function syncBackupToDrive(
     ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
     : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
 
-  const res = await driveFetch(uploadUrl, token, {
+  const res = await driveFetch(uploadUrl, token, clientId, {
     method: existingFileId ? 'PATCH' : 'POST',
     headers: {
       'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -258,18 +424,33 @@ export async function syncBackupToDrive(
   return Date.now();
 }
 
-export async function restoreBackupFromDrive(clientId: string): Promise<DriveBackupPayload> {
-  const token = await authorizeGoogleDrive(clientId, true);
-  const folderId = await ensureBackupFolder(token);
-  const fileId = await findBackupFileId(token, folderId);
+export async function restoreBackupFromDrive(
+  clientId: string,
+  initialPayload?: DriveBackupPayload
+): Promise<DriveBackupPayload> {
+  const token = await ensureValidGoogleToken(clientId).catch(() =>
+    authorizeGoogleDrive(clientId, true)
+  );
+  const folderId = await ensureBackupFolder(token, clientId);
+  const fileId = await findBackupFileId(token, clientId, folderId);
 
+  // Auto-create initial backup cleanly without red error when Drive folder is empty
   if (!fileId) {
-    throw new Error(`No backup found in "${BACKUP_FOLDER_NAME}" on your Google Drive.`);
+    const starter: DriveBackupPayload = initialPayload || {
+      version: 2,
+      exportedAt: Date.now(),
+      chats: [],
+      folders: [],
+      byokSettings: DEFAULT_BYOK_SETTINGS,
+    };
+    await syncBackupToDrive(clientId, starter);
+    return starter;
   }
 
   const res = await driveFetch(
     `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,
-    token
+    token,
+    clientId
   );
   if (!res.ok) {
     throw new Error(`Failed to download backup (${res.status})`);

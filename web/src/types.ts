@@ -90,7 +90,10 @@ export type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
 
 export interface KaggleGpuStatusResponse {
   state: KaggleGpuState;
+  status?: KaggleGpuState;
   acceleratorTier?: KaggleAcceleratorTier;
+  gpuTier?: KaggleAcceleratorTier;
+  notebookSlug?: string | null;
   activeModel: string;
   uptimeSeconds: number;
   idleCountdownSeconds: number;

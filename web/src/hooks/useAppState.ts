@@ -17,7 +17,9 @@ import {
 import { loadChatsFromDB, loadFoldersFromDB, saveChatsToDB, saveFoldersToDB } from '../services/db';
 import {
   clearDriveToken,
+  ensureValidGoogleToken,
   getSavedDriveToken,
+  getTokenExpiresAt,
   restoreBackupFromDrive,
   signInWithGoogle,
   syncBackupToDrive,
@@ -44,6 +46,7 @@ export function useAppState() {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
 
   const [googleToken, setGoogleToken] = useState<string | null>(() => getSavedDriveToken());
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [workerUser, setWorkerUser] = useState<WorkerMeResponse | null>(null);
 
   const [byokSettings, setByokSettings] = useState<ByokSettings>(() => {
@@ -147,6 +150,40 @@ export function useAppState() {
       return null;
     }
   }, []);
+
+  useEffect(() => {
+    const onRefreshed = (e: Event) => {
+      const detail = (e as CustomEvent<{ token?: string }>).detail;
+      if (detail?.token) {
+        setGoogleToken(detail.token);
+        setSessionExpired(false);
+      }
+    };
+    const onExpired = () => {
+      setSessionExpired(true);
+    };
+    window.addEventListener('jimmy:google-token-refreshed', onRefreshed);
+    window.addEventListener('jimmy:google-session-expired', onExpired);
+    return () => {
+      window.removeEventListener('jimmy:google-token-refreshed', onRefreshed);
+      window.removeEventListener('jimmy:google-session-expired', onExpired);
+    };
+  }, []);
+
+  // Proactive silent refresh 3 minutes before token expiry
+  useEffect(() => {
+    if (!googleToken || !GOOGLE_CLIENT_ID) return;
+    const checkAndRefresh = () => {
+      const exp = getTokenExpiresAt();
+      if (!exp || Date.now() >= exp) {
+        void ensureValidGoogleToken(GOOGLE_CLIENT_ID, true).catch(() => {
+          // Listener handles jimmy:google-session-expired if interaction is required
+        });
+      }
+    };
+    const timer = window.setInterval(checkAndRefresh, 45_000);
+    return () => window.clearInterval(timer);
+  }, [googleToken]);
 
   useEffect(() => {
     if (googleToken) {
@@ -326,6 +363,7 @@ export function useAppState() {
     try {
       const { token, profile } = await signInWithGoogle(GOOGLE_CLIENT_ID);
       setGoogleToken(token);
+      setSessionExpired(false);
       setUserProfile(profile);
       await refreshWorkerUser(token);
       setSyncStatus('idle');
@@ -338,6 +376,7 @@ export function useAppState() {
   const handleSignOut = useCallback(() => {
     clearDriveToken();
     setGoogleToken(null);
+    setSessionExpired(false);
     setWorkerUser(null);
     setUserProfile({ mode: 'guest', name: 'Guest' });
     setSyncStatus('idle');
@@ -373,7 +412,14 @@ export function useAppState() {
     setSyncStatus('syncing');
     setSyncError(null);
     try {
-      const backup = await restoreBackupFromDrive(GOOGLE_CLIENT_ID);
+      const initialPayload: DriveBackupPayload = {
+        version: 2,
+        exportedAt: Date.now(),
+        chats,
+        folders,
+        byokSettings,
+      };
+      const backup = await restoreBackupFromDrive(GOOGLE_CLIENT_ID, initialPayload);
       setChats(backup.chats);
       setFolders(backup.folders);
       if (backup.byokSettings) {
@@ -390,7 +436,7 @@ export function useAppState() {
       setSyncStatus('error');
       setSyncError(err instanceof Error ? err.message : 'Google Drive restore failed.');
     }
-  }, []);
+  }, [chats, folders, byokSettings]);
 
   return {
     chats,
@@ -399,6 +445,7 @@ export function useAppState() {
     activeChatId,
     setActiveChatId,
     googleToken,
+    sessionExpired,
     workerUser,
     availableModels,
     byokSettings,

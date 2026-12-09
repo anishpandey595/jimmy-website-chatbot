@@ -42,6 +42,7 @@ export function App() {
     activeChatId,
     setActiveChatId,
     googleToken,
+    sessionExpired,
     workerUser,
     availableModels,
     byokSettings,
@@ -86,6 +87,7 @@ export function App() {
   });
 
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
+  const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [usageByProvider, setUsageByProvider] = useState<Record<string, ProviderUsageSnapshot>>({});
   const [lastTurnTokens, setLastTurnTokens] = useState<number>(0);
@@ -150,7 +152,10 @@ export function App() {
           setKaggleStatus(st);
           const transitioned =
             prevKaggleStateRef.current !== null && prevKaggleStateRef.current !== st.state;
-          const missingOnlineModel = st.state === 'online' && !hasKaggleModel;
+          const missingOnlineModel =
+            st.state === 'online' &&
+            (!hasKaggleModel ||
+              (Boolean(st.activeModel) && !availableModels.some((m) => m.id === st.activeModel)));
           if (
             (transitioned && (st.state === 'online' || st.state === 'offline')) ||
             missingOnlineModel
@@ -167,7 +172,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isAdmin, googleToken, hasKaggleModel, refreshWorkerUser]);
+  }, [isAdmin, googleToken, hasKaggleModel, availableModels, refreshWorkerUser]);
 
   const contextTokens = useMemo(() => {
     if (!activeChat) return 0;
@@ -236,6 +241,9 @@ export function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       setStreamingMsgId(assistantMsgId);
+      setStreamingStatus(
+        activeModel.provider === 'kaggle' ? 'Warming up GPU VRAM (~10-15s)...' : null
+      );
       autoScrollRef.current = true;
 
       const sysPrompt =
@@ -250,7 +258,11 @@ export function App() {
         byokSettings,
         controller.signal,
         {
+          onStatus: (status) => {
+            setStreamingStatus(status);
+          },
           onChunk: (fullText, reasoning) => {
+            setStreamingStatus(null);
             updateMessage(chatId, assistantMsgId, (m) => ({
               ...m,
               content: fullText,
@@ -259,6 +271,7 @@ export function App() {
             if (autoScrollRef.current) scrollToBottom('auto');
           },
           onDone: (fullText, reasoning, meta) => {
+            setStreamingStatus(null);
             updateMessage(chatId, assistantMsgId, (m) => ({
               ...m,
               content: fullText,
@@ -279,6 +292,7 @@ export function App() {
             }
           },
           onError: (err) => {
+            setStreamingStatus(null);
             updateMessage(chatId, assistantMsgId, (m) => ({
               ...m,
               content: err.message,
@@ -497,7 +511,12 @@ export function App() {
                 />
                 <span className="hidden sm:inline">
                   {kaggleStatus.state === 'online'
-                    ? 'GPU Online'
+                    ? kaggleStatus.gpuTier === 'dual-t4' ||
+                      kaggleStatus.acceleratorTier === 'dual-t4' ||
+                      kaggleStatus.notebookSlug === 'notebookcb51bda80e' ||
+                      kaggleStatus.activeModel?.includes('32B')
+                      ? 'GPU Online • 32B Dual-T4'
+                      : 'GPU Online • 14B T4'
                     : kaggleStatus.state === 'starting'
                       ? kaggleStatus.stage || 'GPU Starting'
                       : 'Stopping'}
@@ -522,6 +541,16 @@ export function App() {
                   </button>
                 )}
               </div>
+            )}
+
+            {sessionExpired && (
+              <button
+                type="button"
+                onClick={() => void handleSignInGoogle()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+              >
+                Session expired — Reconnect Google
+              </button>
             )}
 
             {!isOnline && (
@@ -618,6 +647,7 @@ export function App() {
                   key={msg.id}
                   message={msg}
                   isStreaming={streamingMsgId === msg.id}
+                  streamingStatus={streamingMsgId === msg.id ? streamingStatus : null}
                   isSpeaking={speakingMsgId === msg.id}
                   onRegenerate={
                     msg.role === 'assistant' ? () => handleRegenerate(msg.id) : undefined

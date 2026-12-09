@@ -24,6 +24,7 @@ import { JimmyLogo } from './JimmyLogo';
 interface ChatMessageProps {
   message: Message;
   isStreaming?: boolean;
+  streamingStatus?: string | null;
   isSpeaking?: boolean;
   onRegenerate?: () => void;
   onEditUserMessage?: (messageId: string, newContent: string) => void;
@@ -79,6 +80,7 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
 export function ChatMessage({
   message,
   isStreaming = false,
+  streamingStatus,
   isSpeaking = false,
   onRegenerate,
   onEditUserMessage,
@@ -248,6 +250,11 @@ export function ChatMessage({
                 <span className="h-2 w-2 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
                 <span className="h-2 w-2 animate-bounce rounded-full bg-purple-500 [animation-delay:-0.15s]" />
                 <span className="h-2 w-2 animate-bounce rounded-full bg-rose-500" />
+                {streamingStatus && (
+                  <span className="ml-2 text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+                    {streamingStatus}
+                  </span>
+                )}
               </span>
             )}
           </div>

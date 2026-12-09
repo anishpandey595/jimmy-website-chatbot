@@ -1,4 +1,5 @@
 import {
+  GOOGLE_CLIENT_ID,
   WORKER_URL,
   type ApprovedUserRule,
   type KaggleAcceleratorTier,
@@ -10,19 +11,43 @@ import {
   type WorkerAdminConfigResponse,
   type WorkerMeResponse,
 } from '../types';
+import { clearDriveToken, ensureValidGoogleToken } from './googleDrive';
 
-async function workerFetch(path: string, token: string, init?: RequestInit): Promise<Response> {
+async function workerFetch(
+  path: string,
+  token: string,
+  init?: RequestInit,
+  retried = false
+): Promise<Response> {
   if (!WORKER_URL) {
     throw new Error('VITE_WORKER_URL is not configured.');
   }
-  return fetch(`${WORKER_URL}${path}`, {
+
+  let activeToken = token;
+  if (GOOGLE_CLIENT_ID) {
+    try {
+      activeToken = await ensureValidGoogleToken(GOOGLE_CLIENT_ID);
+    } catch {
+      // Fall back to passed token if silent refresh isn't needed or failed
+    }
+  }
+
+  const res = await fetch(`${WORKER_URL}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${activeToken}`,
       ...(init?.headers || {}),
     },
   });
+
+  if (res.status === 401 && !retried && GOOGLE_CLIENT_ID) {
+    clearDriveToken(false);
+    const refreshed = await ensureValidGoogleToken(GOOGLE_CLIENT_ID, true);
+    return workerFetch(path, refreshed, init, true);
+  }
+
+  return res;
 }
 
 export async function fetchWorkerMe(token: string): Promise<WorkerMeResponse> {
