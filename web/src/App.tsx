@@ -134,6 +134,8 @@ export function App() {
       .catch(() => {});
   }, [googleToken, isApproved]);
 
+  const hasKaggleModel = availableModels.some((m) => m.provider === 'kaggle');
+
   useEffect(() => {
     if (!isAdmin || !googleToken) {
       setKaggleStatus(null);
@@ -146,10 +148,12 @@ export function App() {
         .then((st) => {
           if (cancelled) return;
           setKaggleStatus(st);
+          const transitioned =
+            prevKaggleStateRef.current !== null && prevKaggleStateRef.current !== st.state;
+          const missingOnlineModel = st.state === 'online' && !hasKaggleModel;
           if (
-            prevKaggleStateRef.current !== null &&
-            prevKaggleStateRef.current !== st.state &&
-            (st.state === 'online' || st.state === 'offline')
+            (transitioned && (st.state === 'online' || st.state === 'offline')) ||
+            missingOnlineModel
           ) {
             void refreshWorkerUser();
           }
@@ -163,7 +167,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isAdmin, googleToken, refreshWorkerUser]);
+  }, [isAdmin, googleToken, hasKaggleModel, refreshWorkerUser]);
 
   const contextTokens = useMemo(() => {
     if (!activeChat) return 0;

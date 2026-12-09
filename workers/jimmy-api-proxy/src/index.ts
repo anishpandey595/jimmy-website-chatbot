@@ -40,6 +40,7 @@ interface KaggleRuntimeInfo {
   state: KaggleRuntimeState;
   acceleratorTier?: KaggleAcceleratorTier;
   activeModelId: string;
+  activeModels?: string[];
   tunnelUrl: string;
   idleTimeoutMinutes: number;
   startedAt?: number;
@@ -100,7 +101,7 @@ interface VerifiedUser {
 
 const ADMIN_STATE_KV_KEY = 'admin:state:v2';
 const KAGGLE_RUNTIME_KV_KEY = 'kaggle:runtime:v1';
-const KAGGLE_HEARTBEAT_TTL_MS = 90_000;
+const KAGGLE_HEARTBEAT_TTL_MS = 120_000;
 
 const DEFAULT_PROVIDER_CAPS: Record<ProviderId, ProviderCapConfig> = {
   gemini: {
@@ -295,7 +296,7 @@ function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) 
 
   if (runtime.state === 'online' && !isKaggleOnlineAndFresh(runtime, now)) {
     effectiveState = 'offline';
-    error = error || 'Kaggle heartbeat timed out (>90s).';
+    error = error || 'Kaggle heartbeat timed out (>120s).';
   } else if (runtime.state === 'starting' && runtime.startedAt && now - runtime.startedAt > 15 * 60_000) {
     effectiveState = 'offline';
     error = error || 'Kaggle startup timed out (>15m).';
@@ -611,14 +612,24 @@ async function getAllowedModelsForUser(
   }
 
   const baseModels = [...state.models];
-  if (kaggleLive && runtime?.activeModelId && !baseModels.some((m) => m.id === runtime.activeModelId)) {
-    baseModels.push({
-      id: runtime.activeModelId,
-      name: `${runtime.activeModelId.split('/').pop() || runtime.activeModelId} (Kaggle GPU)`,
-      provider: 'kaggle',
-      badges: ['Reasoning', 'Code'],
-      enabled: true,
-    });
+  if (kaggleLive && runtime) {
+    const kaggleIds = Array.from(
+      new Set([
+        ...(Array.isArray(runtime.activeModels) ? runtime.activeModels : []),
+        ...(runtime.activeModelId ? [runtime.activeModelId] : []),
+      ].filter(Boolean))
+    );
+    for (const kid of kaggleIds) {
+      if (!baseModels.some((m) => m.id === kid)) {
+        baseModels.push({
+          id: kid,
+          name: `${kid.split('/').pop() || kid} (Kaggle GPU)`,
+          provider: 'kaggle',
+          badges: ['Reasoning', 'Code'],
+          enabled: true,
+        });
+      }
+    }
   }
 
   const enabledModels = baseModels.filter(
@@ -746,6 +757,33 @@ export default {
           (Array.isArray(body.models) && body.models[0]) ||
           '';
 
+        let activeModels = Array.isArray(body.models)
+          ? body.models.map((m) => String(m).trim()).filter(Boolean)
+          : [];
+
+        if (activeModels.length === 0) {
+          try {
+            const modelsEndpoint = validatedUrl.endsWith('/v1')
+              ? `${validatedUrl}/models`
+              : `${validatedUrl}/v1/models`;
+            const mRes = await fetch(modelsEndpoint, {
+              headers: {
+                Authorization: 'Bearer ollama',
+                'ngrok-skip-browser-warning': 'true',
+              },
+            });
+            if (mRes.ok) {
+              const mData = (await mRes.json()) as { data?: Array<{ id: string }> };
+              activeModels = (mData.data || []).map((m) => m.id).filter(Boolean);
+            }
+          } catch {
+            // Fallback to activeModelId below
+          }
+        }
+        if (activeModelId && !activeModels.includes(activeModelId)) {
+          activeModels.unshift(activeModelId);
+        }
+
         const idleTimeoutMinutes =
           typeof body.idleTimeoutMinutes === 'number' && body.idleTimeoutMinutes >= 5
             ? Math.min(115, Math.floor(body.idleTimeoutMinutes))
@@ -755,7 +793,8 @@ export default {
           ...runtime,
           state: 'online',
           tunnelUrl: validatedUrl,
-          activeModelId,
+          activeModelId: activeModelId || activeModels[0] || '',
+          activeModels,
           idleTimeoutMinutes,
           startedAt: runtime.startedAt || now,
           registeredAt: now,
@@ -774,7 +813,12 @@ export default {
         state.kaggleBaseUrl = validatedUrl;
         await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
 
-        return jsonResponse({ ok: true, state: 'online', tunnelUrl: validatedUrl }, 200, origin, env);
+        return jsonResponse(
+          { ok: true, state: 'online', tunnelUrl: validatedUrl, models: activeModels },
+          200,
+          origin,
+          env
+        );
       }
 
       if (url.pathname === '/api/internal/kaggle-stage' && request.method === 'POST') {
@@ -788,10 +832,14 @@ export default {
         if (incomingToken && (runtime.supersededRunTokens || []).includes(incomingToken)) {
           return jsonResponse({ ok: false, action: 'stop', stop: true }, 200, origin, env);
         }
-        if (runtime.state === 'starting' || runtime.state === 'online' || !incomingToken) {
+        // Never downgrade an already-online session back to starting
+        if (runtime.state === 'online') {
+          return jsonResponse({ ok: true, state: 'online' }, 200, origin, env);
+        }
+        if (runtime.state === 'starting' || !incomingToken) {
           const updated: KaggleRuntimeInfo = {
             ...runtime,
-            state: runtime.state === 'offline' ? 'starting' : runtime.state,
+            state: 'starting',
             stage: (body.stage || runtime.stage || 'Starting').slice(0, 80),
             lastHeartbeat: Date.now(),
             kaggleKernelStatus: 'running',
@@ -804,6 +852,8 @@ export default {
       if (url.pathname === '/api/internal/kaggle-heartbeat' && request.method === 'POST') {
         const body = (await request.json().catch(() => ({}))) as {
           runToken?: string;
+          tunnelUrl?: string;
+          modelId?: string;
         };
         const now = Date.now();
         const runtime = await loadKaggleRuntime(env);
@@ -824,6 +874,22 @@ export default {
           );
         }
 
+        if (typeof body.tunnelUrl === 'string' && body.tunnelUrl.trim()) {
+          try {
+            const validTunnel = validateKaggleTunnelUrl(body.tunnelUrl);
+            runtime.tunnelUrl = validTunnel;
+            if (!runtime.stopRequested && runtime.state !== 'stopping') {
+              runtime.state = 'online';
+              runtime.stage = runtime.stage || 'Online';
+              runtime.registeredAt = runtime.registeredAt || now;
+            }
+          } catch {
+            // Ignore invalid tunnelUrl in heartbeat
+          }
+        }
+        if (typeof body.modelId === 'string' && body.modelId.trim() && !runtime.activeModelId) {
+          runtime.activeModelId = body.modelId.trim();
+        }
         runtime.lastHeartbeat = now;
         await saveKaggleRuntime(env, runtime);
 
@@ -1250,6 +1316,7 @@ export default {
 
       if (url.pathname === '/api/admin/kaggle/status' && request.method === 'GET') {
         let current = kaggleRuntime;
+        // Never overwrite an online session with "starting" / "Starting Container"
         if (
           (current.state === 'starting' || current.state === 'stopping') &&
           env.KAGGLE_USERNAME &&
@@ -1271,6 +1338,13 @@ export default {
               const kStatus = (kst.status || '').toLowerCase();
               const failure = (kst.failureMessage || '').trim();
 
+              // Re-read KV after external fetch to avoid overwriting concurrent /kaggle-register
+              const latest = await loadKaggleRuntime(env);
+              if (latest.state === 'online' && !latest.stopRequested) {
+                return jsonResponse(buildKaggleStatusPayload(latest), 200, origin, env);
+              }
+              current = latest;
+
               if (kStatus === 'error' || failure) {
                 current = {
                   ...current,
@@ -1283,18 +1357,22 @@ export default {
                 await saveKaggleRuntime(env, current);
               } else if (
                 (kStatus === 'complete' || kStatus === 'cancelacknowledged') &&
-                current.state === 'starting'
+                (current.state === 'starting' || current.state === 'stopping')
               ) {
                 current = {
                   ...current,
                   state: 'offline',
                   tunnelUrl: '',
+                  stopRequested: false,
                   kaggleKernelStatus: kst.status,
-                  stage: 'Exited',
-                  error: 'Kaggle kernel exited before registering tunnel.',
+                  stage: current.state === 'stopping' ? 'Stopped' : 'Exited',
+                  error:
+                    current.state === 'starting'
+                      ? 'Kaggle kernel exited before registering tunnel.'
+                      : undefined,
                 };
                 await saveKaggleRuntime(env, current);
-              } else if (kStatus) {
+              } else if (kStatus && current.state === 'starting') {
                 const stageLabel =
                   current.stage && current.stage !== 'Queued on Kaggle'
                     ? current.stage
@@ -1351,12 +1429,35 @@ export default {
           );
         }
 
+        let discoveredModels: string[] = [];
+        try {
+          const modelsEndpoint = validatedUrl.endsWith('/v1')
+            ? `${validatedUrl}/models`
+            : `${validatedUrl}/v1/models`;
+          const mRes = await fetch(modelsEndpoint, {
+            headers: {
+              Authorization: 'Bearer ollama',
+              'ngrok-skip-browser-warning': 'true',
+            },
+          });
+          if (mRes.ok) {
+            const mData = (await mRes.json()) as { data?: Array<{ id: string }> };
+            discoveredModels = (mData.data || []).map((m) => m.id).filter(Boolean);
+          }
+        } catch {
+          // Fallback to safeModelId
+        }
+        if (safeModelId && !discoveredModels.includes(safeModelId)) {
+          discoveredModels.unshift(safeModelId);
+        }
+
         const now = Date.now();
         const updated: KaggleRuntimeInfo = {
           ...kaggleRuntime,
           state: 'online',
           tunnelUrl: validatedUrl,
           activeModelId: safeModelId,
+          activeModels: discoveredModels,
           registeredAt: now,
           lastHeartbeat: now,
           lastActivity: now,
