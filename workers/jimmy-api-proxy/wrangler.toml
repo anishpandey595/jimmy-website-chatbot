@@ -5,7 +5,7 @@ compatibility_date = "2025-02-01"
 [vars]
 ADMIN_EMAIL = "anishpandey595@gmail.com"
 GOOGLE_CLIENT_ID = "908812051835-uc2helbt56acds298f91dn7gvc9tok5j.apps.googleusercontent.com"
-ALLOWED_ORIGINS = "https://anishpandey595.github.io,http://localhost:5173"
+ALLOWED_ORIGINS = "https://askjimmy.me,https://www.askjimmy.me,https://anishpandey595.github.io,http://localhost:5173"
 
 [[kv_namespaces]]
 binding = "JIMMY_KV"

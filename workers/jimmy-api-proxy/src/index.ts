@@ -171,11 +171,18 @@ const DEFAULT_ADMIN_STATE: StoredAdminState = {
 
 // ---------------- Security Helpers ----------------
 
-function securityHeaders(origin: string | null, env: Env): Record<string, string> {
-  const allowed = (env.ALLOWED_ORIGINS || 'https://anishpandey595.github.io,http://localhost:5173')
+const DEFAULT_ALLOWED_ORIGINS =
+  'https://askjimmy.me,https://www.askjimmy.me,https://anishpandey595.github.io,http://localhost:5173';
+
+function getAllowedOrigins(env: Env): string[] {
+  return (env.ALLOWED_ORIGINS || DEFAULT_ALLOWED_ORIGINS)
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function securityHeaders(origin: string | null, env: Env): Record<string, string> {
+  const allowed = getAllowedOrigins(env);
 
   const headers: Record<string, string> = {
     'X-Content-Type-Options': 'nosniff',
@@ -206,11 +213,7 @@ function jsonResponse(data: unknown, status: number, origin: string | null, env:
 
 function isOriginAllowed(origin: string | null, env: Env): boolean {
   if (!origin) return true;
-  const allowed = (env.ALLOWED_ORIGINS || 'https://anishpandey595.github.io,http://localhost:5173')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return allowed.includes(origin);
+  return getAllowedOrigins(env).includes(origin);
 }
 
 export function validateExternalHttpsUrl(rawUrl: string): string {
