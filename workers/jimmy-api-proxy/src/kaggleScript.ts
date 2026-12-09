@@ -3,6 +3,7 @@ export interface KaggleScriptConfig {
   idleTimeoutMinutes: number;
   webhookBaseUrl: string;
   webhookSecret: string;
+  runToken?: string;
 }
 
 export function sanitizeKaggleModelId(modelId: string): string {
@@ -22,12 +23,13 @@ export function generateKaggleGpuScript(config: KaggleScriptConfig): string {
   const safeModelId = sanitizeKaggleModelId(config.modelId);
   const safeIdleMinutes = Math.max(5, Math.min(115, Math.floor(config.idleTimeoutMinutes || 15)));
   const safeWebhookBase = config.webhookBaseUrl.trim().replace(/\/+$/, '');
+  const safeRunToken = (config.runToken || '').trim();
 
   return `#!/usr/bin/env python3
 """
-Jimmy AI - Self-Stopping Kaggle Dual-T4 GPU Server
+Jimmy AI - Self-Stopping Kaggle GPU Server (Single-T4 / Dual-T4)
 Runs Ollama + cloudflared tunnel, registers with Jimmy Worker, and auto-stops
-on admin stop, idle timeout, or hard 2-hour safety cap.
+on admin stop, idle timeout, superseded run_token, or hard 2-hour safety cap.
 """
 
 import json
@@ -48,6 +50,7 @@ MAX_RUNTIME_SECONDS = 7200  # Hard 2-hour safety cap
 HEARTBEAT_INTERVAL_SECONDS = 30
 WEBHOOK_BASE_URL = ${JSON.stringify(safeWebhookBase)}
 WEBHOOK_SECRET = ${JSON.stringify(config.webhookSecret)}
+RUN_TOKEN = ${JSON.stringify(safeRunToken)}
 
 TUNNEL_REGEX = re.compile(r"https://(?!api\\.)[a-z0-9-]+-[a-z0-9-]+\\.trycloudflare\\.com")
 
@@ -85,15 +88,18 @@ def post_webhook(path: str, payload: dict) -> dict:
 
 def report_stage(stage: str, detail: str = "") -> None:
     try:
-        post_webhook(
+        res = post_webhook(
             "/api/internal/kaggle-stage",
             {
                 "stage": stage,
                 "detail": detail,
                 "modelId": MODEL_ID,
+                "runToken": RUN_TOKEN,
                 "uptimeSeconds": int(time.time() - start_time),
             },
         )
+        if res.get("stop") is True or res.get("action") == "stop":
+            cleanup_and_exit("Superseded or stopped during startup", 0)
     except Exception as exc:
         log(f"Stage webhook warning ({stage}): {exc}")
 
@@ -121,7 +127,12 @@ def cleanup_and_exit(reason: str, exit_code: int = 0) -> None:
     try:
         post_webhook(
             "/api/internal/kaggle-unregister",
-            {"reason": reason, "modelId": MODEL_ID, "uptimeSeconds": int(time.time() - start_time)},
+            {
+                "reason": reason,
+                "modelId": MODEL_ID,
+                "runToken": RUN_TOKEN,
+                "uptimeSeconds": int(time.time() - start_time),
+            },
         )
         log("Unregistered from Worker.")
     except Exception as exc:
@@ -257,8 +268,11 @@ def main() -> None:
             "modelId": MODEL_ID,
             "models": pulled_models,
             "idleTimeoutMinutes": IDLE_TIMEOUT_MINUTES,
+            "runToken": RUN_TOKEN,
         }
-        post_webhook("/api/internal/kaggle-register", reg_payload)
+        reg_res = post_webhook("/api/internal/kaggle-register", reg_payload)
+        if reg_res.get("stop") is True or reg_res.get("action") == "stop":
+            cleanup_and_exit("Superseded by newer GPU run", 0)
         log("Registered live tunnel with Jimmy Worker.")
 
         while True:
@@ -277,7 +291,7 @@ def main() -> None:
             try:
                 hb = post_webhook(
                     "/api/internal/kaggle-heartbeat",
-                    {"modelId": MODEL_ID, "uptimeSeconds": int(elapsed)},
+                    {"modelId": MODEL_ID, "runToken": RUN_TOKEN, "uptimeSeconds": int(elapsed)},
                 )
                 action = hb.get("action") or hb.get("status")
                 idle_sec = float(hb.get("idleSeconds", 0))

@@ -1,6 +1,7 @@
 import {
   WORKER_URL,
   type ApprovedUserRule,
+  type KaggleAcceleratorTier,
   type KaggleGpuStatusResponse,
   type ModelDefinition,
   type ProviderCapConfig,
@@ -113,11 +114,12 @@ export async function fetchKaggleStatus(token: string): Promise<KaggleGpuStatusR
 export async function startKaggleGpu(
   token: string,
   modelId: string,
-  idleTimeoutMinutes: number
+  idleTimeoutMinutes: number,
+  acceleratorTier: KaggleAcceleratorTier = 'single-t4'
 ): Promise<KaggleGpuStatusResponse> {
   const res = await workerFetch('/api/admin/kaggle/start', token, {
     method: 'POST',
-    body: JSON.stringify({ modelId, idleTimeoutMinutes }),
+    body: JSON.stringify({ modelId, idleTimeoutMinutes, acceleratorTier }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

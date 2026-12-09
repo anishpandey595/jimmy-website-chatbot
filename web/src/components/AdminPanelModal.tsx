@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  Copy,
   Cpu,
   Link2,
   Play,
@@ -23,29 +25,81 @@ import {
   stopKaggleGpu,
   testAdminProvider,
 } from '../services/workerApi';
-import type {
-  ApprovedUserRule,
-  KaggleGpuStatusResponse,
-  ModelDefinition,
-  ProviderId,
-  WorkerAdminConfigResponse,
+import {
+  WORKER_URL,
+  type ApprovedUserRule,
+  type KaggleAcceleratorTier,
+  type KaggleGpuStatusResponse,
+  type ModelDefinition,
+  type ProviderId,
+  type WorkerAdminConfigResponse,
 } from '../types';
 
-const KAGGLE_PRESET_MODELS = [
-  {
-    id: 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M',
-    label: 'QwQ-32B Abliterated (General Uncensored)',
-  },
-  {
-    id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
-    label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
-  },
-  {
-    id: 'hf.co/bartowski/DeepSeek-R1-Distill-Qwen-32B-abliterated-GGUF:Q4_K_M',
-    label: 'DeepSeek-R1-Distill-32B Abliterated (Reasoning)',
-  },
-  { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
-];
+const KAGGLE_PRESET_MODELS: Record<
+  KaggleAcceleratorTier,
+  Array<{ id: string; label: string }>
+> = {
+  'single-t4': [
+    {
+      id: 'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M',
+      label: 'Qwen2.5-14B Abliterated v2 (General Uncensored)',
+    },
+    {
+      id: 'hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M',
+      label: 'Qwen2.5-Coder-14B Abliterated (Coding Uncensored)',
+    },
+    {
+      id: 'hf.co/mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF:Q4_K_M',
+      label: 'DeepSeek-R1-Distill-14B Abliterated (Reasoning)',
+    },
+    { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
+  ],
+  'dual-t4': [
+    {
+      id: 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M',
+      label: 'QwQ-32B Abliterated (General Uncensored)',
+    },
+    {
+      id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
+      label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
+    },
+    {
+      id: 'hf.co/bartowski/DeepSeek-R1-Distill-Qwen-32B-abliterated-GGUF:Q4_K_M',
+      label: 'DeepSeek-R1-Distill-32B Abliterated (Reasoning)',
+    },
+    { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
+  ],
+};
+
+function buildManualNotebookSnippet(modelId: string): string {
+  const base = WORKER_URL || 'https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev';
+  return `# Paste into any Kaggle Notebook cell (enable GPU + Internet, add Kaggle Secret: JIMMY_WEBHOOK_SECRET)
+import json, os, re, subprocess, sys, threading, time, urllib.request
+from kaggle_secrets import UserSecretsClient
+
+MODEL_ID = ${JSON.stringify(modelId)}
+WEBHOOK_BASE = ${JSON.stringify(base)}
+SECRET = UserSecretsClient().get_secret("JIMMY_WEBHOOK_SECRET").strip()
+
+def post(path, data):
+    req = urllib.request.Request(f"{WEBHOOK_BASE}{path}", json.dumps(data).encode(), {"Content-Type": "application/json", "X-Kaggle-Secret": SECRET})
+    with urllib.request.urlopen(req, timeout=20) as r: return json.loads(r.read() or "{}")
+
+subprocess.run(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq zstd && curl -fsSL https://ollama.com/install.sh | sh && wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -O /tmp/cf.deb && dpkg -i /tmp/cf.deb"], check=True)
+env = {**os.environ, "OLLAMA_HOST": "0.0.0.0:11434", "OLLAMA_ORIGINS": "*", "OLLAMA_MODELS": "/tmp/ollama_models", "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0", "OLLAMA_CONTEXT_LENGTH": "16384"}
+ol = subprocess.Popen(["ollama", "serve"], env=env)
+time.sleep(5)
+subprocess.run(["ollama", "pull", MODEL_ID], check=True)
+cf = subprocess.Popen(["cloudflared", "tunnel", "--url", "http://127.0.0.1:11434", "--protocol", "http2", "--no-autoupdate"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+url = next(m.group(0) for line in cf.stdout if (m := re.search(r"https://(?!api\\.)[a-z0-9-]+-[a-z0-9-]+\\.trycloudflare\\.com", line)))
+post("/api/internal/kaggle-register", {"tunnelUrl": f"{url}/v1", "modelId": MODEL_ID, "idleTimeoutMinutes": 15})
+print("Jimmy Online:", url)
+while True:
+    time.sleep(30)
+    hb = post("/api/internal/kaggle-heartbeat", {"modelId": MODEL_ID})
+    if hb.get("stop") or hb.get("idleSeconds", 0) >= hb.get("idleTimeoutSeconds", 900):
+        cf.terminate(); ol.terminate(); post("/api/internal/kaggle-unregister", {"reason": "auto-stop"}); sys.exit(0)`;
+}
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -95,13 +149,16 @@ export function AdminPanelModal({
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserQuota, setNewUserQuota] = useState(100);
 
-  // Kaggle Dual-T4 GPU automation state
+  // Kaggle GPU automation state
   const [kaggleStatus, setKaggleStatus] = useState<KaggleGpuStatusResponse | null>(null);
-  const [kagglePreset, setKagglePreset] = useState(KAGGLE_PRESET_MODELS[0].id);
+  const [kaggleTier, setKaggleTier] = useState<KaggleAcceleratorTier>('single-t4');
+  const [kagglePreset, setKagglePreset] = useState(KAGGLE_PRESET_MODELS['single-t4'][0].id);
   const [kaggleCustomModel, setKaggleCustomModel] = useState('');
   const [kaggleIdleMinutes, setKaggleIdleMinutes] = useState(15);
   const [kaggleBusy, setKaggleBusy] = useState(false);
   const [manualTunnelUrl, setManualTunnelUrl] = useState('');
+  const [showNotebookCell, setShowNotebookCell] = useState(false);
+  const [copiedCell, setCopiedCell] = useState(false);
   const prevStateRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -210,9 +267,11 @@ export function AdminPanelModal({
     setError('');
     setStatusMsg('');
     try {
-      const st = await startKaggleGpu(googleToken, chosenModel, kaggleIdleMinutes);
+      const st = await startKaggleGpu(googleToken, chosenModel, kaggleIdleMinutes, kaggleTier);
       setKaggleStatus(st);
-      setStatusMsg('Kaggle Dual-T4 GPU notebook pushed & starting (~2-3 min)...');
+      setStatusMsg(
+        `Kaggle ${kaggleTier === 'dual-t4' ? 'Dual-T4 (32B)' : 'Fast Single-T4 (14B)'} GPU pushed & starting...`
+      );
       onConfigSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to start Kaggle GPU');
@@ -370,7 +429,7 @@ export function AdminPanelModal({
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Cpu className="h-4 w-4 text-[#0B57D0] dark:text-[#A8C7FA]" />
-                  <h3 className="text-sm font-semibold">Kaggle Uncensored GPU (Dual-T4)</h3>
+                  <h3 className="text-sm font-semibold">Kaggle Uncensored GPU</h3>
                 </div>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
@@ -404,7 +463,26 @@ export function AdminPanelModal({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+                    GPU Tier
+                  </label>
+                  <select
+                    value={kaggleTier}
+                    onChange={(e) => {
+                      const nextTier = e.target.value as KaggleAcceleratorTier;
+                      setKaggleTier(nextTier);
+                      setKagglePreset(KAGGLE_PRESET_MODELS[nextTier][0].id);
+                    }}
+                    disabled={kaggleStatus?.state === 'starting' || kaggleStatus?.state === 'online'}
+                    className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none disabled:opacity-60 dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
+                  >
+                    <option value="single-t4">Fast Single-T4 • 14B Uncensored</option>
+                    <option value="dual-t4">Dual-T4 • 32B Uncensored</option>
+                  </select>
+                </div>
+
                 <div className="sm:col-span-2">
                   <label className="mb-1 block text-[11px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
                     Uncensored Model
@@ -415,7 +493,7 @@ export function AdminPanelModal({
                     disabled={kaggleStatus?.state === 'starting' || kaggleStatus?.state === 'online'}
                     className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none disabled:opacity-60 dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
                   >
-                    {KAGGLE_PRESET_MODELS.map((m) => (
+                    {KAGGLE_PRESET_MODELS[kaggleTier].map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label}
                       </option>
@@ -519,6 +597,50 @@ export function AdminPanelModal({
                     <span>Connect Tunnel</span>
                   </button>
                 </div>
+              </div>
+
+              {/* Collapsible Manual Notebook Cell Snippet */}
+              <div className="mt-2.5 border-t border-[#E3E3E3] pt-2 dark:border-[#3C4043]">
+                <button
+                  type="button"
+                  onClick={() => setShowNotebookCell((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0B57D0] hover:underline dark:text-[#A8C7FA]"
+                >
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform ${showNotebookCell ? 'rotate-180' : ''}`}
+                  />
+                  <span>Manual Notebook Cell (for Run All / Save &amp; Run All / notebookcb51bda80e)</span>
+                </button>
+                {showNotebookCell && (
+                  <div className="mt-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
+                      <span>Uses Kaggle Secret: JIMMY_WEBHOOK_SECRET (auto-registers &amp; auto-sleeps)</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const model =
+                            kagglePreset === '__custom__'
+                              ? kaggleCustomModel.trim() || KAGGLE_PRESET_MODELS[kaggleTier][0].id
+                              : kagglePreset;
+                          void navigator.clipboard.writeText(buildManualNotebookSnippet(model));
+                          setCopiedCell(true);
+                          setTimeout(() => setCopiedCell(false), 2000);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full border border-[#E3E3E3] px-2.5 py-0.5 text-[10px] font-medium hover:bg-black/5 dark:border-[#3C4043]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedCell ? 'Copied!' : 'Copy Cell'}</span>
+                      </button>
+                    </div>
+                    <pre className="jimmy-scroll max-h-44 overflow-auto rounded-xl border border-[#E3E3E3] bg-white p-2.5 text-[10px] leading-relaxed dark:border-[#3C4043] dark:bg-[#1E1F20]">
+                      {buildManualNotebookSnippet(
+                        kagglePreset === '__custom__'
+                          ? kaggleCustomModel.trim() || KAGGLE_PRESET_MODELS[kaggleTier][0].id
+                          : kagglePreset
+                      )}
+                    </pre>
+                  </div>
+                )}
               </div>
             </div>
 

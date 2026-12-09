@@ -18,7 +18,7 @@ import urllib.request
 
 MODEL_ID = os.environ.get(
     "JIMMY_MODEL_ID",
-    "hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M",
+    "hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M",
 )
 IDLE_TIMEOUT_MINUTES = int(os.environ.get("JIMMY_IDLE_TIMEOUT_MINUTES", "15"))
 IDLE_TIMEOUT_SECONDS = IDLE_TIMEOUT_MINUTES * 60
@@ -28,7 +28,20 @@ WEBHOOK_BASE_URL = os.environ.get(
     "JIMMY_WEBHOOK_BASE_URL",
     "https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev",
 )
-WEBHOOK_SECRET = os.environ.get("KAGGLE_WEBHOOK_SECRET", "")
+
+
+def _resolve_webhook_secret() -> str:
+    env_val = os.environ.get("KAGGLE_WEBHOOK_SECRET") or os.environ.get("JIMMY_WEBHOOK_SECRET") or ""
+    if env_val.strip():
+        return env_val.strip()
+    try:
+        from kaggle_secrets import UserSecretsClient
+        return UserSecretsClient().get_secret("JIMMY_WEBHOOK_SECRET").strip()
+    except Exception:
+        return ""
+
+
+WEBHOOK_SECRET = _resolve_webhook_secret()
 
 TUNNEL_REGEX = re.compile(r"https://(?!api\.)[a-z0-9-]+-[a-z0-9-]+\.trycloudflare\.com")
 

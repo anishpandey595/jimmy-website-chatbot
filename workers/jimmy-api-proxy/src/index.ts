@@ -34,9 +34,11 @@ interface ApprovedUserRule {
 }
 
 type KaggleRuntimeState = 'offline' | 'starting' | 'online' | 'stopping';
+type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
 
 interface KaggleRuntimeInfo {
   state: KaggleRuntimeState;
+  acceleratorTier?: KaggleAcceleratorTier;
   activeModelId: string;
   tunnelUrl: string;
   idleTimeoutMinutes: number;
@@ -49,6 +51,8 @@ interface KaggleRuntimeInfo {
   kernelSlug?: string;
   stage?: string;
   kaggleKernelStatus?: string;
+  activeRunToken?: string;
+  supersededRunTokens?: string[];
 }
 
 interface ProviderCapConfig {
@@ -312,6 +316,7 @@ function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) 
 
   return {
     state: effectiveState,
+    acceleratorTier: runtime.acceleratorTier || 'single-t4',
     activeModel: runtime.activeModelId || '',
     uptimeSeconds,
     idleCountdownSeconds,
@@ -708,6 +713,7 @@ export default {
           modelId?: string;
           models?: string[];
           idleTimeoutMinutes?: number;
+          runToken?: string;
         };
         let validatedUrl = '';
         try {
@@ -723,22 +729,41 @@ export default {
 
         const now = Date.now();
         const runtime = await loadKaggleRuntime(env);
+        const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+        const superseded = runtime.supersededRunTokens || [];
+        if (incomingToken && superseded.includes(incomingToken)) {
+          return jsonResponse(
+            { ok: false, action: 'stop', stop: true, reason: 'superseded' },
+            200,
+            origin,
+            env
+          );
+        }
+
         const activeModelId =
           (typeof body.modelId === 'string' && body.modelId.trim()) ||
           runtime.activeModelId ||
           (Array.isArray(body.models) && body.models[0]) ||
           '';
 
+        const idleTimeoutMinutes =
+          typeof body.idleTimeoutMinutes === 'number' && body.idleTimeoutMinutes >= 5
+            ? Math.min(115, Math.floor(body.idleTimeoutMinutes))
+            : runtime.idleTimeoutMinutes || 15;
+
         const updated: KaggleRuntimeInfo = {
           ...runtime,
           state: 'online',
           tunnelUrl: validatedUrl,
           activeModelId,
+          idleTimeoutMinutes,
+          startedAt: runtime.startedAt || now,
           registeredAt: now,
           lastHeartbeat: now,
           lastActivity: now,
           stopRequested: false,
-          stage: 'Online',
+          activeRunToken: incomingToken || '',
+          stage: incomingToken ? 'Online' : 'Online (Manual Run)',
           kaggleKernelStatus: 'running',
           error: undefined,
         };
@@ -756,11 +781,17 @@ export default {
         const body = (await request.json().catch(() => ({}))) as {
           stage?: string;
           detail?: string;
+          runToken?: string;
         };
         const runtime = await loadKaggleRuntime(env);
-        if (runtime.state === 'starting' || runtime.state === 'online') {
+        const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+        if (incomingToken && (runtime.supersededRunTokens || []).includes(incomingToken)) {
+          return jsonResponse({ ok: false, action: 'stop', stop: true }, 200, origin, env);
+        }
+        if (runtime.state === 'starting' || runtime.state === 'online' || !incomingToken) {
           const updated: KaggleRuntimeInfo = {
             ...runtime,
+            state: runtime.state === 'offline' ? 'starting' : runtime.state,
             stage: (body.stage || runtime.stage || 'Starting').slice(0, 80),
             lastHeartbeat: Date.now(),
             kaggleKernelStatus: 'running',
@@ -771,8 +802,28 @@ export default {
       }
 
       if (url.pathname === '/api/internal/kaggle-heartbeat' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          runToken?: string;
+        };
         const now = Date.now();
         const runtime = await loadKaggleRuntime(env);
+        const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+        if (incomingToken && (runtime.supersededRunTokens || []).includes(incomingToken)) {
+          return jsonResponse(
+            {
+              status: 'stop',
+              action: 'stop',
+              stop: true,
+              reason: 'superseded',
+              idleSeconds: 0,
+              idleTimeoutSeconds: (runtime.idleTimeoutMinutes || 15) * 60,
+            },
+            200,
+            origin,
+            env
+          );
+        }
+
         runtime.lastHeartbeat = now;
         await saveKaggleRuntime(env, runtime);
 
@@ -798,13 +849,24 @@ export default {
       }
 
       if (url.pathname === '/api/internal/kaggle-unregister' && request.method === 'POST') {
-        const body = (await request.json().catch(() => ({}))) as { reason?: string };
+        const body = (await request.json().catch(() => ({}))) as {
+          reason?: string;
+          runToken?: string;
+        };
         const runtime = await loadKaggleRuntime(env);
+        const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+        // Do not let a superseded run's cleanup overwrite a newer active run
+        if (incomingToken && runtime.activeRunToken && incomingToken !== runtime.activeRunToken) {
+          return jsonResponse({ ok: true, ignored: true }, 200, origin, env);
+        }
+
         const updated: KaggleRuntimeInfo = {
           ...runtime,
           state: 'offline',
           tunnelUrl: '',
           stopRequested: false,
+          activeRunToken: '',
+          stage: 'Offline',
           error:
             body.reason && /error|fatal|failed/i.test(body.reason) ? body.reason : undefined,
         };
@@ -1039,6 +1101,7 @@ export default {
         const body = (await request.json().catch(() => ({}))) as {
           modelId?: string;
           idleTimeoutMinutes?: number;
+          acceleratorTier?: KaggleAcceleratorTier;
         };
         const kaggleUser = (env.KAGGLE_USERNAME || '').trim();
         const kaggleKey = (env.KAGGLE_KEY || '').trim();
@@ -1053,7 +1116,15 @@ export default {
           );
         }
 
-        let safeModelId = 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M';
+        const acceleratorTier: KaggleAcceleratorTier =
+          body.acceleratorTier === 'dual-t4' ? 'dual-t4' : 'single-t4';
+
+        const defaultModel =
+          acceleratorTier === 'dual-t4'
+            ? 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M'
+            : 'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M';
+
+        let safeModelId = defaultModel;
         try {
           if (typeof body.modelId === 'string' && body.modelId.trim()) {
             safeModelId = sanitizeKaggleModelId(body.modelId);
@@ -1067,18 +1138,52 @@ export default {
           );
         }
 
+        // Verify Hugging Face GGUF repo exists (HTTP 200) before pushing to Kaggle
+        if (safeModelId.startsWith('hf.co/')) {
+          const repoSlug = safeModelId.slice(6).split(':')[0];
+          try {
+            const hfCheck = await fetch(`https://huggingface.co/${repoSlug}`, {
+              method: 'HEAD',
+              headers: { 'User-Agent': 'Jimmy-Worker/1.0' },
+            });
+            if (hfCheck.status === 401 || hfCheck.status === 404) {
+              return jsonResponse(
+                {
+                  error: `Hugging Face repo "${repoSlug}" returned HTTP ${hfCheck.status}. Please select a verified public GGUF model.`,
+                },
+                400,
+                origin,
+                env
+              );
+            }
+          } catch {
+            // Allow if HF HEAD transiently times out
+          }
+        }
+
         const idleTimeoutMinutes = Math.max(5, Math.min(115, Number(body.idleTimeoutMinutes) || 15));
         const kernelSlug = `${kaggleUser}/jimmy-uncensored-gpu`;
+        const runToken = crypto.randomUUID();
+        const superseded = [...(kaggleRuntime.supersededRunTokens || [])];
+        if (kaggleRuntime.activeRunToken) {
+          superseded.push(kaggleRuntime.activeRunToken);
+        }
+        const boundedSuperseded = superseded.slice(-20);
+
         const script = generateKaggleGpuScript({
           modelId: safeModelId,
           idleTimeoutMinutes,
           webhookBaseUrl: url.origin,
           webhookSecret,
+          runToken,
         });
+
+        const machineShape = acceleratorTier === 'dual-t4' ? 'GPU_T4_X2' : 'NvidiaTeslaT4';
 
         const now = Date.now();
         const nextRuntime: KaggleRuntimeInfo = {
           state: 'starting',
+          acceleratorTier,
           activeModelId: safeModelId,
           tunnelUrl: '',
           idleTimeoutMinutes,
@@ -1088,6 +1193,8 @@ export default {
           kernelSlug,
           stage: 'Queued on Kaggle',
           kaggleKernelStatus: 'queued',
+          activeRunToken: runToken,
+          supersededRunTokens: boundedSuperseded,
           error: undefined,
         };
         await saveKaggleRuntime(env, nextRuntime);
@@ -1108,8 +1215,8 @@ export default {
             isPrivate: true,
             enableGpu: true,
             enableInternet: true,
-            accelerator: 'NvidiaTeslaT4',
-            machineShape: 'NvidiaTeslaT4',
+            accelerator: machineShape,
+            machineShape,
             datasetDataSources: [],
             competitionDataSources: [],
             kernelDataSources: [],

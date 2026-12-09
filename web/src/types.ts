@@ -86,9 +86,11 @@ export interface ApprovedUserRule {
 }
 
 export type KaggleGpuState = 'offline' | 'starting' | 'online' | 'stopping';
+export type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
 
 export interface KaggleGpuStatusResponse {
   state: KaggleGpuState;
+  acceleratorTier?: KaggleAcceleratorTier;
   activeModel: string;
   uptimeSeconds: number;
   idleCountdownSeconds: number;
