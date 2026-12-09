@@ -54,10 +54,12 @@ interface SidebarProps {
   onToggleTheme: () => void;
   syncStatus: SyncStatus;
   syncError: string | null;
+  sessionExpired?: boolean;
   lastSyncedAt: number | null;
   hasDriveClientId: boolean;
   onSyncDrive: () => void;
   onRestoreDrive: () => void;
+  onReconnectGoogle?: () => void;
 }
 
 const FOLDER_COLORS: Record<FolderColor, string> = {
@@ -120,10 +122,12 @@ export function Sidebar({
   onToggleTheme,
   syncStatus,
   syncError,
+  sessionExpired = false,
   lastSyncedAt,
   hasDriveClientId,
   onSyncDrive,
   onRestoreDrive,
+  onReconnectGoogle,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
@@ -640,26 +644,43 @@ export function Sidebar({
               <span className="truncate font-medium">
                 {syncStatus === 'syncing'
                   ? 'Syncing Drive...'
-                  : syncStatus === 'error'
-                    ? 'Drive Sync Error'
-                    : lastSyncedAt
-                      ? 'Synced to your Drive'
-                      : 'Google Drive Backup'}
+                  : sessionExpired
+                    ? 'Google Session Expired'
+                    : syncStatus === 'error'
+                      ? 'Drive Sync Error'
+                      : lastSyncedAt
+                        ? 'Synced to your Drive'
+                        : 'Google Drive Backup'}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={onSyncDrive}
-              disabled={syncStatus === 'syncing'}
-              title={hasDriveClientId ? 'Sync to Jimmy_AI_Backups' : 'Configure Google Client ID in Settings'}
-              className="inline-flex items-center gap-1 rounded-full bg-[#E8F0FE] px-2.5 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#D3E3FD] disabled:opacity-50 dark:bg-[#282A2C] dark:text-[#A8C7FA]"
-            >
-              <RefreshCw className={`h-3 w-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
-              <span>Sync</span>
-            </button>
+            {sessionExpired && onReconnectGoogle ? (
+              <button
+                type="button"
+                onClick={onReconnectGoogle}
+                disabled={syncStatus === 'syncing'}
+                title="1-hour Google session expired — click to reconnect"
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/30 disabled:opacity-50 dark:text-amber-300"
+              >
+                <RefreshCw className={`h-3 w-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                <span>Reconnect</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onSyncDrive}
+                disabled={syncStatus === 'syncing'}
+                title={hasDriveClientId ? 'Sync to Jimmy_AI_Backups' : 'Configure Google Client ID in Settings'}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E8F0FE] px-2.5 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#D3E3FD] disabled:opacity-50 dark:bg-[#282A2C] dark:text-[#A8C7FA]"
+              >
+                <RefreshCw className={`h-3 w-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                <span>Sync</span>
+              </button>
+            )}
           </div>
           {syncError && (
-            <p className="mt-1 line-clamp-2 text-[10px] text-rose-500">{syncError}</p>
+            <p className="mt-1 break-words text-[10px] leading-snug text-rose-500" title={syncError}>
+              {syncError}
+            </p>
           )}
           <div className="mt-1.5 flex items-center justify-between text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
             <span>

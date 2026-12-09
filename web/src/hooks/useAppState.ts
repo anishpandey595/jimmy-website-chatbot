@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_BYOK_MODELS,
   DEFAULT_BYOK_SETTINGS,
@@ -20,6 +20,8 @@ import {
   ensureValidGoogleToken,
   getSavedDriveToken,
   getTokenExpiresAt,
+  GoogleSessionExpiredError,
+  mergeDriveBackups,
   restoreBackupFromDrive,
   signInWithGoogle,
   syncBackupToDrive,
@@ -79,6 +81,7 @@ export function useAppState() {
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncRevision, setSyncRevision] = useState(0);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => {
     try {
       const raw = localStorage.getItem(LAST_SYNC_KEY);
@@ -87,6 +90,35 @@ export function useAppState() {
       return null;
     }
   });
+
+  const latestStateRef = useRef({ chats, folders, byokSettings });
+  latestStateRef.current = { chats, folders, byokSettings };
+
+  const startupSyncAttemptedRef = useRef(false);
+
+  const markDirty = useCallback(() => {
+    setSyncRevision((r) => r + 1);
+  }, []);
+
+  const recordSyncSuccess = useCallback((ts: number) => {
+    setLastSyncedAt(ts);
+    setSyncStatus('synced');
+    setSyncError(null);
+    setSessionExpired(false);
+    try {
+      localStorage.setItem(LAST_SYNC_KEY, String(ts));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const recordSyncFailure = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof GoogleSessionExpiredError) {
+      setSessionExpired(true);
+    }
+    setSyncStatus('error');
+    setSyncError(err instanceof Error ? err.message : fallback);
+  }, []);
 
   // Load chats & folders from IndexedDB on mount
   useEffect(() => {
@@ -221,19 +253,23 @@ export function useAppState() {
     byokSettings.keys,
   ]);
 
-  const startNewChat = useCallback((folderId: string | null = null) => {
-    if (folderId) {
-      const id = generateId();
-      const now = Date.now();
-      setChats((prev) => [
-        { id, title: 'New chat', folderId, messages: [], createdAt: now, updatedAt: now },
-        ...prev,
-      ]);
-      setActiveChatId(id);
-    } else {
-      setActiveChatId(null);
-    }
-  }, []);
+  const startNewChat = useCallback(
+    (folderId: string | null = null) => {
+      if (folderId) {
+        const id = generateId();
+        const now = Date.now();
+        setChats((prev) => [
+          { id, title: 'New chat', folderId, messages: [], createdAt: now, updatedAt: now },
+          ...prev,
+        ]);
+        setActiveChatId(id);
+        markDirty();
+      } else {
+        setActiveChatId(null);
+      }
+    },
+    [markDirty]
+  );
 
   const ensureChatAndAddMessage = useCallback(
     (message: Message, targetChatId?: string | null): string => {
@@ -268,9 +304,10 @@ export function useAppState() {
         ];
       });
       setActiveChatId(id);
+      markDirty();
       return id;
     },
-    []
+    [markDirty]
   );
 
   const updateMessage = useCallback(
@@ -286,8 +323,9 @@ export function useAppState() {
             : c
         )
       );
+      markDirty();
     },
-    []
+    [markDirty]
   );
 
   const replaceMessagesFrom = useCallback(
@@ -300,62 +338,187 @@ export function useAppState() {
           return { ...c, messages: [...prefix, ...newMessages], updatedAt: Date.now() };
         })
       );
+      markDirty();
     },
-    []
+    [markDirty]
   );
 
-  const renameChat = useCallback((chatId: string, title: string) => {
-    const trimmed = title.trim();
-    if (!trimmed) return;
-    setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, title: trimmed } : c)));
-  }, []);
+  const renameChat = useCallback(
+    (chatId: string, title: string) => {
+      const trimmed = title.trim();
+      if (!trimmed) return;
+      setChats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, title: trimmed, updatedAt: Date.now() } : c))
+      );
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const moveChatToFolder = useCallback((chatId: string, folderId: string | null) => {
-    setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, folderId } : c)));
-  }, []);
+  const moveChatToFolder = useCallback(
+    (chatId: string, folderId: string | null) => {
+      setChats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, folderId, updatedAt: Date.now() } : c))
+      );
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const togglePinChat = useCallback((chatId: string) => {
-    setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, pinned: !c.pinned } : c)));
-  }, []);
+  const togglePinChat = useCallback(
+    (chatId: string) => {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId ? { ...c, pinned: !c.pinned, updatedAt: Date.now() } : c
+        )
+      );
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const deleteChat = useCallback((chatId: string) => {
-    setChats((prev) => prev.filter((c) => c.id !== chatId));
-    setActiveChatId((curr) => (curr === chatId ? null : curr));
-  }, []);
+  const deleteChat = useCallback(
+    (chatId: string) => {
+      setChats((prev) => prev.filter((c) => c.id !== chatId));
+      setActiveChatId((curr) => (curr === chatId ? null : curr));
+      markDirty();
+    },
+    [markDirty]
+  );
 
   const clearAllChats = useCallback(() => {
     setChats([]);
     setFolders([]);
     setActiveChatId(null);
-  }, []);
+    markDirty();
+  }, [markDirty]);
 
-  const createFolder = useCallback((name: string, color: FolderColor, icon: FolderIcon) => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    setFolders((prev) => [
-      ...prev,
-      { id: generateId(), name: trimmed, color, icon, collapsed: false, createdAt: Date.now() },
-    ]);
-  }, []);
+  const createFolder = useCallback(
+    (name: string, color: FolderColor, icon: FolderIcon) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const now = Date.now();
+      setFolders((prev) => [
+        ...prev,
+        { id: generateId(), name: trimmed, color, icon, collapsed: false, createdAt: now, updatedAt: now },
+      ]);
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const renameFolder = useCallback((folderId: string, name: string) => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    setFolders((prev) => prev.map((f) => (f.id === folderId ? { ...f, name: trimmed } : f)));
-  }, []);
+  const renameFolder = useCallback(
+    (folderId: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      setFolders((prev) =>
+        prev.map((f) => (f.id === folderId ? { ...f, name: trimmed, updatedAt: Date.now() } : f))
+      );
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const toggleFolderCollapsed = useCallback((folderId: string) => {
-    setFolders((prev) =>
-      prev.map((f) => (f.id === folderId ? { ...f, collapsed: !f.collapsed } : f))
-    );
-  }, []);
+  const toggleFolderCollapsed = useCallback(
+    (folderId: string) => {
+      setFolders((prev) =>
+        prev.map((f) =>
+          f.id === folderId ? { ...f, collapsed: !f.collapsed, updatedAt: Date.now() } : f
+        )
+      );
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const deleteFolder = useCallback((folderId: string) => {
-    setFolders((prev) => prev.filter((f) => f.id !== folderId));
-    setChats((prev) =>
-      prev.map((c) => (c.folderId === folderId ? { ...c, folderId: null } : c))
-    );
-  }, []);
+  const deleteFolder = useCallback(
+    (folderId: string) => {
+      setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      setChats((prev) =>
+        prev.map((c) =>
+          c.folderId === folderId ? { ...c, folderId: null, updatedAt: Date.now() } : c
+        )
+      );
+      markDirty();
+    },
+    [markDirty]
+  );
+
+  const fetchAndMergeFromDrive = useCallback(
+    async (interactive = false) => {
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const snapshot = latestStateRef.current;
+        const localPayload: DriveBackupPayload = {
+          version: 2,
+          exportedAt: Date.now(),
+          chats: snapshot.chats,
+          folders: snapshot.folders,
+          byokSettings: snapshot.byokSettings,
+        };
+        const remote = await restoreBackupFromDrive(GOOGLE_CLIENT_ID, localPayload, { interactive });
+        const { merged, needsUpload } = mergeDriveBackups(localPayload, remote);
+        setChats(merged.chats);
+        setFolders(merged.folders);
+        setByokSettings(merged.byokSettings);
+
+        const ts = needsUpload
+          ? await syncBackupToDrive(GOOGLE_CLIENT_ID, merged, { interactive })
+          : Date.now();
+        recordSyncSuccess(ts);
+      } catch (err) {
+        recordSyncFailure(err, 'Google Drive restore failed.');
+      }
+    },
+    [recordSyncFailure, recordSyncSuccess]
+  );
+
+  // On page reload while signed in, silently renew token if needed and fetch-and-merge from Drive
+  useEffect(() => {
+    if (!dbLoaded || userProfile.mode !== 'google' || !GOOGLE_CLIENT_ID) return;
+    if (startupSyncAttemptedRef.current) return;
+    startupSyncAttemptedRef.current = true;
+
+    void (async () => {
+      try {
+        const token = await ensureValidGoogleToken(GOOGLE_CLIENT_ID);
+        setGoogleToken(token);
+        setSessionExpired(false);
+        await fetchAndMergeFromDrive(false);
+      } catch (err) {
+        recordSyncFailure(err, 'Google session expired — please reconnect Google.');
+      }
+    })();
+  }, [dbLoaded, userProfile.mode, fetchAndMergeFromDrive, recordSyncFailure]);
+
+  // Automatic debounced background sync on chat/folder mutations
+  useEffect(() => {
+    if (!dbLoaded || userProfile.mode !== 'google' || syncRevision === 0 || !GOOGLE_CLIENT_ID) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        setSyncStatus('syncing');
+        setSyncError(null);
+        try {
+          const snapshot = latestStateRef.current;
+          const payload: DriveBackupPayload = {
+            version: 2,
+            exportedAt: Date.now(),
+            chats: snapshot.chats,
+            folders: snapshot.folders,
+            byokSettings: snapshot.byokSettings,
+          };
+          const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, { interactive: false });
+          recordSyncSuccess(ts);
+        } catch (err) {
+          recordSyncFailure(err, 'Google Drive auto-sync failed.');
+        }
+      })();
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [dbLoaded, userProfile.mode, syncRevision, recordSyncFailure, recordSyncSuccess]);
 
   const handleSignInGoogle = useCallback(async () => {
     setSyncError(null);
@@ -365,13 +528,12 @@ export function useAppState() {
       setGoogleToken(token);
       setSessionExpired(false);
       setUserProfile(profile);
-      await refreshWorkerUser(token);
-      setSyncStatus('idle');
+      startupSyncAttemptedRef.current = true;
+      await Promise.all([refreshWorkerUser(token), fetchAndMergeFromDrive(false)]);
     } catch (err) {
-      setSyncStatus('error');
-      setSyncError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      recordSyncFailure(err, 'Google Sign-In failed.');
     }
-  }, [refreshWorkerUser]);
+  }, [fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser]);
 
   const handleSignOut = useCallback(() => {
     clearDriveToken();
@@ -381,62 +543,31 @@ export function useAppState() {
     setUserProfile({ mode: 'guest', name: 'Guest' });
     setSyncStatus('idle');
     setSyncError(null);
+    startupSyncAttemptedRef.current = false;
   }, []);
 
   const handleSyncToDrive = useCallback(async () => {
     setSyncStatus('syncing');
     setSyncError(null);
     try {
+      const snapshot = latestStateRef.current;
       const payload: DriveBackupPayload = {
         version: 2,
         exportedAt: Date.now(),
-        chats,
-        folders,
-        byokSettings,
+        chats: snapshot.chats,
+        folders: snapshot.folders,
+        byokSettings: snapshot.byokSettings,
       };
-      const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload);
-      setLastSyncedAt(ts);
-      setSyncStatus('synced');
-      try {
-        localStorage.setItem(LAST_SYNC_KEY, String(ts));
-      } catch {
-        // Ignore
-      }
+      const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, { interactive: true });
+      recordSyncSuccess(ts);
     } catch (err) {
-      setSyncStatus('error');
-      setSyncError(err instanceof Error ? err.message : 'Google Drive sync failed.');
+      recordSyncFailure(err, 'Google Drive sync failed.');
     }
-  }, [chats, folders, byokSettings]);
+  }, [recordSyncFailure, recordSyncSuccess]);
 
   const handleRestoreFromDrive = useCallback(async () => {
-    setSyncStatus('syncing');
-    setSyncError(null);
-    try {
-      const initialPayload: DriveBackupPayload = {
-        version: 2,
-        exportedAt: Date.now(),
-        chats,
-        folders,
-        byokSettings,
-      };
-      const backup = await restoreBackupFromDrive(GOOGLE_CLIENT_ID, initialPayload);
-      setChats(backup.chats);
-      setFolders(backup.folders);
-      if (backup.byokSettings) {
-        setByokSettings((prev) => ({
-          ...prev,
-          ...backup.byokSettings,
-          keys: { ...prev.keys, ...(backup.byokSettings.keys || {}) },
-        }));
-      }
-      setActiveChatId(null);
-      setLastSyncedAt(Date.now());
-      setSyncStatus('synced');
-    } catch (err) {
-      setSyncStatus('error');
-      setSyncError(err instanceof Error ? err.message : 'Google Drive restore failed.');
-    }
-  }, [chats, folders, byokSettings]);
+    await fetchAndMergeFromDrive(true);
+  }, [fetchAndMergeFromDrive]);
 
   return {
     chats,

@@ -36,6 +36,7 @@ export interface Folder {
   icon: FolderIcon;
   collapsed?: boolean;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface ChatSession {

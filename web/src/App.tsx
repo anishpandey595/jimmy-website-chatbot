@@ -449,10 +449,12 @@ export function App() {
         onToggleTheme={toggleTheme}
         syncStatus={syncStatus}
         syncError={syncError}
+        sessionExpired={sessionExpired}
         lastSyncedAt={lastSyncedAt}
         hasDriveClientId={Boolean(GOOGLE_CLIENT_ID)}
         onSyncDrive={() => void handleSyncToDrive()}
         onRestoreDrive={() => void handleRestoreFromDrive()}
+        onReconnectGoogle={() => void handleSignInGoogle()}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-x-hidden">
