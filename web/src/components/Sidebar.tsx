@@ -643,13 +643,13 @@ export function Sidebar({
               )}
               <span className="truncate font-medium">
                 {syncStatus === 'syncing'
-                  ? 'Syncing Drive...'
+                  ? 'Saving to Drive...'
                   : sessionExpired
                     ? 'Google Session Expired'
                     : syncStatus === 'error'
                       ? 'Drive Sync Error'
-                      : lastSyncedAt
-                        ? 'Synced to your Drive'
+                      : syncStatus === 'synced' || lastSyncedAt
+                        ? 'Synced to Drive'
                         : 'Google Drive Backup'}
               </span>
             </div>

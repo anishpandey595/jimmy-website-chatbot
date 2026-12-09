@@ -223,6 +223,8 @@ export interface DriveBackupPayload {
   chats: ChatSession[];
   folders: Folder[];
   byokSettings: ByokSettings;
+  deletedChatIds?: Record<string, number>;
+  deletedFolderIds?: Record<string, number>;
 }
 
 export const GOOGLE_CLIENT_ID = (

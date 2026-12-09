@@ -9,6 +9,8 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid profile e
 const BACKUP_FOLDER_NAME = 'Jimmy_AI_Backups';
 const BACKUP_FILE_NAME = 'jimmy_ai_backup.json';
 const TOKEN_STORAGE_KEY = 'jimmy_gdrive_token';
+const LAST_SYNCED_HASH_KEY = 'jimmy_drive_last_synced_hash_v1';
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REFRESH_BUFFER_SEC = 180; // Refresh 3 minutes before expiry
 
 interface GisTokenResponse {
@@ -426,18 +428,34 @@ async function findBackupFileId(
   return data.files?.[0]?.id || null;
 }
 
+function sanitizeTombstones(
+  map?: Record<string, number>,
+  now = Date.now()
+): Record<string, number> {
+  if (!map || typeof map !== 'object') return {};
+  const out: Record<string, number> = {};
+  for (const [id, ts] of Object.entries(map)) {
+    const num = Number(ts);
+    if (id && Number.isFinite(num) && num > 0 && now - num <= TOMBSTONE_TTL_MS) {
+      out[id] = num;
+    }
+  }
+  return out;
+}
+
 function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload {
+  const now = Date.now();
   return {
     version: payload.version || 2,
-    exportedAt: payload.exportedAt || Date.now(),
+    exportedAt: payload.exportedAt || now,
     chats: Array.isArray(payload.chats)
       ? payload.chats.map((c) => ({
           id: c.id,
           title: c.title || 'New chat',
           folderId: c.folderId ?? null,
           messages: Array.isArray(c.messages) ? c.messages : [],
-          createdAt: c.createdAt || Date.now(),
-          updatedAt: c.updatedAt || c.createdAt || Date.now(),
+          createdAt: c.createdAt || now,
+          updatedAt: c.updatedAt || c.createdAt || now,
           ...(c.pinned ? { pinned: true } : {}),
         }))
       : [],
@@ -448,29 +466,100 @@ function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload 
           color: f.color,
           icon: f.icon,
           collapsed: Boolean(f.collapsed),
-          createdAt: f.createdAt || Date.now(),
+          createdAt: f.createdAt || now,
           ...(f.updatedAt ? { updatedAt: f.updatedAt } : {}),
         }))
       : [],
     byokSettings: payload.byokSettings || DEFAULT_BYOK_SETTINGS,
+    deletedChatIds: sanitizeTombstones(payload.deletedChatIds, now),
+    deletedFolderIds: sanitizeTombstones(payload.deletedFolderIds, now),
   };
+}
+
+export function getLastSyncedHash(): string | null {
+  try {
+    return localStorage.getItem(LAST_SYNCED_HASH_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setLastSyncedHash(hash: string | null): void {
+  try {
+    if (hash === null) {
+      localStorage.removeItem(LAST_SYNCED_HASH_KEY);
+    } else {
+      localStorage.setItem(LAST_SYNCED_HASH_KEY, hash);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function computePayloadContentHash(payload: DriveBackupPayload): string {
+  const clean = sanitizeBackupPayload(payload);
+  const sortedChats = [...clean.chats].sort((a, b) => a.id.localeCompare(b.id));
+  const sortedFolders = [...clean.folders].sort((a, b) => a.id.localeCompare(b.id));
+  const sortedDeletedChats = Object.keys(clean.deletedChatIds || {})
+    .sort()
+    .reduce<Record<string, number>>((acc, k) => {
+      acc[k] = clean.deletedChatIds![k];
+      return acc;
+    }, {});
+  const sortedDeletedFolders = Object.keys(clean.deletedFolderIds || {})
+    .sort()
+    .reduce<Record<string, number>>((acc, k) => {
+      acc[k] = clean.deletedFolderIds![k];
+      return acc;
+    }, {});
+
+  const canonical = JSON.stringify({
+    version: clean.version,
+    chats: sortedChats,
+    folders: sortedFolders,
+    byokSettings: clean.byokSettings,
+    deletedChatIds: sortedDeletedChats,
+    deletedFolderIds: sortedDeletedFolders,
+  });
+
+  // Dual 32-bit FNV-1a hash + length for deterministic, collision-resistant content fingerprinting
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < canonical.length; i++) {
+    const c = canonical.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}:${canonical.length}`;
 }
 
 export async function syncBackupToDrive(
   clientId: string,
   payload: DriveBackupPayload,
-  options?: { interactive?: boolean }
+  options?: { interactive?: boolean; force?: boolean }
 ): Promise<number> {
+  const cleanPayload = sanitizeBackupPayload(payload);
+  const contentHash = computePayloadContentHash(cleanPayload);
+
+  if (!options?.force && contentHash === getLastSyncedHash()) {
+    return Date.now();
+  }
+
   // Serialize concurrent uploads so we never race and create duplicate backup files
   if (inflightSyncPromise) {
     await inflightSyncPromise.catch(() => undefined);
   }
 
   const run = async (): Promise<number> => {
+    if (!options?.force && contentHash === getLastSyncedHash()) {
+      return Date.now();
+    }
+
     const token = await getDriveAccessToken(clientId, options?.interactive ?? false);
     const folderId = await ensureBackupFolder(token, clientId);
     const existingFileId = await findBackupFileId(token, clientId, folderId);
-    const cleanPayload = sanitizeBackupPayload(payload);
 
     const metadata = existingFileId
       ? { name: BACKUP_FILE_NAME }
@@ -505,6 +594,7 @@ export async function syncBackupToDrive(
       throw new Error(await extractDriveErrorMessage(res, 'Drive backup failed'));
     }
 
+    setLastSyncedHash(contentHash);
     return Date.now();
   };
 
@@ -560,32 +650,45 @@ export function mergeDriveBackups(
   local: DriveBackupPayload,
   remote: DriveBackupPayload
 ): { merged: DriveBackupPayload; needsUpload: boolean } {
-  let needsUpload = false;
+  const now = Date.now();
+  const cleanLocal = sanitizeBackupPayload(local);
+  const cleanRemote = sanitizeBackupPayload(remote);
 
-  const folderMap = new Map(remote.folders.map((f) => [f.id, f]));
-  for (const lf of local.folders) {
+  // Merge deletion tombstones by keeping the latest deletion timestamp
+  const deletedFolderIds: Record<string, number> = { ...(cleanRemote.deletedFolderIds || {}) };
+  for (const [id, ts] of Object.entries(cleanLocal.deletedFolderIds || {})) {
+    deletedFolderIds[id] = Math.max(deletedFolderIds[id] || 0, ts);
+  }
+  const deletedChatIds: Record<string, number> = { ...(cleanRemote.deletedChatIds || {}) };
+  for (const [id, ts] of Object.entries(cleanLocal.deletedChatIds || {})) {
+    deletedChatIds[id] = Math.max(deletedChatIds[id] || 0, ts);
+  }
+
+  const folderMap = new Map(cleanRemote.folders.map((f) => [f.id, f]));
+  for (const lf of cleanLocal.folders) {
     const rf = folderMap.get(lf.id);
     if (!rf) {
       folderMap.set(lf.id, lf);
-      needsUpload = true;
     } else {
       const localTs = lf.updatedAt ?? lf.createdAt ?? 0;
       const remoteTs = rf.updatedAt ?? rf.createdAt ?? 0;
       if (localTs > remoteTs) {
         folderMap.set(lf.id, lf);
-        needsUpload = true;
       }
     }
   }
-  const mergedFolders = Array.from(folderMap.values());
+  const mergedFolders = Array.from(folderMap.values()).filter((f) => {
+    const deletedAt = deletedFolderIds[f.id] || 0;
+    const itemTs = f.updatedAt ?? f.createdAt ?? 0;
+    return deletedAt < itemTs;
+  });
   const validFolderIds = new Set(mergedFolders.map((f) => f.id));
 
-  const chatMap = new Map(remote.chats.map((c) => [c.id, c]));
-  for (const lc of local.chats) {
+  const chatMap = new Map(cleanRemote.chats.map((c) => [c.id, c]));
+  for (const lc of cleanLocal.chats) {
     const rc = chatMap.get(lc.id);
     if (!rc) {
       chatMap.set(lc.id, lc);
-      needsUpload = true;
     } else {
       const localTs = lc.updatedAt ?? lc.createdAt ?? 0;
       const remoteTs = rc.updatedAt ?? rc.createdAt ?? 0;
@@ -594,20 +697,24 @@ export function mergeDriveBackups(
         (localTs === remoteTs && lc.messages.length > rc.messages.length)
       ) {
         chatMap.set(lc.id, lc);
-        needsUpload = true;
       }
     }
   }
 
   const mergedChats = Array.from(chatMap.values())
+    .filter((c) => {
+      const deletedAt = deletedChatIds[c.id] || 0;
+      const itemTs = c.updatedAt ?? c.createdAt ?? 0;
+      return deletedAt < itemTs;
+    })
     .map((c) => ({
       ...c,
       folderId: c.folderId && validFolderIds.has(c.folderId) ? c.folderId : null,
     }))
     .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0));
 
-  const remoteKeys = remote.byokSettings?.keys;
-  const localKeys = local.byokSettings.keys;
+  const remoteKeys = cleanRemote.byokSettings?.keys;
+  const localKeys = cleanLocal.byokSettings.keys;
   const mergedKeys = {
     gemini: localKeys.gemini || remoteKeys?.gemini || '',
     groq: localKeys.groq || remoteKeys?.groq || '',
@@ -617,16 +724,16 @@ export function mergeDriveBackups(
   };
 
   const kaggleMap = new Map(
-    (remote.byokSettings?.kaggleModels || []).map((m) => [m.id, m])
+    (cleanRemote.byokSettings?.kaggleModels || []).map((m) => [m.id, m])
   );
-  for (const km of local.byokSettings.kaggleModels || []) {
+  for (const km of cleanLocal.byokSettings.kaggleModels || []) {
     kaggleMap.set(km.id, km);
   }
 
-  const preferRemotePrefs = local.chats.length === 0 && Boolean(remote.byokSettings);
+  const preferRemotePrefs = cleanLocal.chats.length === 0 && Boolean(cleanRemote.byokSettings);
   const basePrefs = preferRemotePrefs
-    ? { ...DEFAULT_BYOK_SETTINGS, ...remote.byokSettings }
-    : { ...DEFAULT_BYOK_SETTINGS, ...remote.byokSettings, ...local.byokSettings };
+    ? { ...DEFAULT_BYOK_SETTINGS, ...cleanRemote.byokSettings }
+    : { ...DEFAULT_BYOK_SETTINGS, ...cleanRemote.byokSettings, ...cleanLocal.byokSettings };
 
   const mergedByok = {
     ...basePrefs,
@@ -634,14 +741,18 @@ export function mergeDriveBackups(
     kaggleModels: Array.from(kaggleMap.values()),
   };
 
-  return {
-    merged: {
-      version: Math.max(local.version || 2, remote.version || 2),
-      exportedAt: Date.now(),
-      chats: mergedChats,
-      folders: mergedFolders,
-      byokSettings: mergedByok,
-    },
-    needsUpload,
+  const merged: DriveBackupPayload = {
+    version: Math.max(cleanLocal.version || 2, cleanRemote.version || 2),
+    exportedAt: now,
+    chats: mergedChats,
+    folders: mergedFolders,
+    byokSettings: mergedByok,
+    deletedChatIds: sanitizeTombstones(deletedChatIds, now),
+    deletedFolderIds: sanitizeTombstones(deletedFolderIds, now),
   };
+
+  const needsUpload =
+    computePayloadContentHash(merged) !== computePayloadContentHash(cleanRemote);
+
+  return { merged, needsUpload };
 }

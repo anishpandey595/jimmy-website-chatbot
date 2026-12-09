@@ -17,12 +17,14 @@ import {
 import { loadChatsFromDB, loadFoldersFromDB, saveChatsToDB, saveFoldersToDB } from '../services/db';
 import {
   clearDriveToken,
+  computePayloadContentHash,
   ensureValidGoogleToken,
   getSavedDriveToken,
   getTokenExpiresAt,
   GoogleSessionExpiredError,
   mergeDriveBackups,
   restoreBackupFromDrive,
+  setLastSyncedHash,
   signInWithGoogle,
   syncBackupToDrive,
 } from '../services/googleDrive';
@@ -31,6 +33,9 @@ import { fetchWorkerMe } from '../services/workerApi';
 const BYOK_SETTINGS_KEY = 'jimmy_byok_settings_v2';
 const USER_PROFILE_KEY = 'jimmy_user_profile_v1';
 const LAST_SYNC_KEY = 'jimmy_last_drive_sync';
+const DELETED_CHATS_KEY = 'jimmy_deleted_chats_v1';
+const DELETED_FOLDERS_KEY = 'jimmy_deleted_folders_v1';
+const SYNC_DEBOUNCE_MS = 800;
 
 function generateId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -82,6 +87,22 @@ export function useAppState() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncRevision, setSyncRevision] = useState(0);
+  const [deletedChatIds, setDeletedChatIds] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem(DELETED_CHATS_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [deletedFolderIds, setDeletedFolderIds] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem(DELETED_FOLDERS_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    } catch {
+      return {};
+    }
+  });
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => {
     try {
       const raw = localStorage.getItem(LAST_SYNC_KEY);
@@ -91,12 +112,29 @@ export function useAppState() {
     }
   });
 
-  const latestStateRef = useRef({ chats, folders, byokSettings });
-  latestStateRef.current = { chats, folders, byokSettings };
+  const latestStateRef = useRef({
+    chats,
+    folders,
+    byokSettings,
+    deletedChatIds,
+    deletedFolderIds,
+  });
+  latestStateRef.current = {
+    chats,
+    folders,
+    byokSettings,
+    deletedChatIds,
+    deletedFolderIds,
+  };
 
   const startupSyncAttemptedRef = useRef(false);
+  const isApplyingCloudStateRef = useRef(false);
+  const hasHydratedCloudRef = useRef(false);
+  const pendingSyncTimerRef = useRef<number | null>(null);
+  const hasPendingSyncRef = useRef(false);
 
   const markDirty = useCallback(() => {
+    if (isApplyingCloudStateRef.current) return;
     setSyncRevision((r) => r + 1);
   }, []);
 
@@ -120,14 +158,35 @@ export function useAppState() {
     setSyncError(err instanceof Error ? err.message : fallback);
   }, []);
 
+  // Persist tombstones to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(DELETED_CHATS_KEY, JSON.stringify(deletedChatIds));
+    } catch {
+      // Ignore
+    }
+  }, [deletedChatIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DELETED_FOLDERS_KEY, JSON.stringify(deletedFolderIds));
+    } catch {
+      // Ignore
+    }
+  }, [deletedFolderIds]);
+
   // Load chats & folders from IndexedDB on mount
   useEffect(() => {
     let active = true;
     Promise.all([loadChatsFromDB(), loadFoldersFromDB()]).then(([dbChats, dbFolders]) => {
       if (!active) return;
+      isApplyingCloudStateRef.current = true;
       setChats(dbChats);
       setFolders(dbFolders);
       setDbLoaded(true);
+      queueMicrotask(() => {
+        isApplyingCloudStateRef.current = false;
+      });
     });
     return () => {
       active = false;
@@ -380,6 +439,7 @@ export function useAppState() {
   const deleteChat = useCallback(
     (chatId: string) => {
       setChats((prev) => prev.filter((c) => c.id !== chatId));
+      setDeletedChatIds((prev) => ({ ...prev, [chatId]: Date.now() }));
       setActiveChatId((curr) => (curr === chatId ? null : curr));
       markDirty();
     },
@@ -387,6 +447,22 @@ export function useAppState() {
   );
 
   const clearAllChats = useCallback(() => {
+    const now = Date.now();
+    const snapshot = latestStateRef.current;
+    if (snapshot.chats.length > 0) {
+      setDeletedChatIds((prev) => {
+        const next = { ...prev };
+        for (const c of snapshot.chats) next[c.id] = now;
+        return next;
+      });
+    }
+    if (snapshot.folders.length > 0) {
+      setDeletedFolderIds((prev) => {
+        const next = { ...prev };
+        for (const f of snapshot.folders) next[f.id] = now;
+        return next;
+      });
+    }
     setChats([]);
     setFolders([]);
     setActiveChatId(null);
@@ -434,6 +510,7 @@ export function useAppState() {
   const deleteFolder = useCallback(
     (folderId: string) => {
       setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      setDeletedFolderIds((prev) => ({ ...prev, [folderId]: Date.now() }));
       setChats((prev) =>
         prev.map((c) =>
           c.folderId === folderId ? { ...c, folderId: null, updatedAt: Date.now() } : c
@@ -444,34 +521,81 @@ export function useAppState() {
     [markDirty]
   );
 
+  const buildCurrentPayload = useCallback((): DriveBackupPayload => {
+    const snapshot = latestStateRef.current;
+    return {
+      version: 2,
+      exportedAt: Date.now(),
+      chats: snapshot.chats,
+      folders: snapshot.folders,
+      byokSettings: snapshot.byokSettings,
+      deletedChatIds: snapshot.deletedChatIds,
+      deletedFolderIds: snapshot.deletedFolderIds,
+    };
+  }, []);
+
   const fetchAndMergeFromDrive = useCallback(
     async (interactive = false) => {
       setSyncStatus('syncing');
       setSyncError(null);
       try {
-        const snapshot = latestStateRef.current;
-        const localPayload: DriveBackupPayload = {
-          version: 2,
-          exportedAt: Date.now(),
-          chats: snapshot.chats,
-          folders: snapshot.folders,
-          byokSettings: snapshot.byokSettings,
-        };
+        const localPayload = buildCurrentPayload();
         const remote = await restoreBackupFromDrive(GOOGLE_CLIENT_ID, localPayload, { interactive });
         const { merged, needsUpload } = mergeDriveBackups(localPayload, remote);
+
+        isApplyingCloudStateRef.current = true;
         setChats(merged.chats);
         setFolders(merged.folders);
         setByokSettings(merged.byokSettings);
+        setDeletedChatIds(merged.deletedChatIds || {});
+        setDeletedFolderIds(merged.deletedFolderIds || {});
+        queueMicrotask(() => {
+          isApplyingCloudStateRef.current = false;
+        });
 
-        const ts = needsUpload
-          ? await syncBackupToDrive(GOOGLE_CLIENT_ID, merged, { interactive })
-          : Date.now();
+        hasHydratedCloudRef.current = true;
+
+        let ts: number;
+        if (needsUpload) {
+          ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, merged, { interactive, force: true });
+        } else {
+          setLastSyncedHash(computePayloadContentHash(merged));
+          ts = Date.now();
+        }
         recordSyncSuccess(ts);
       } catch (err) {
+        isApplyingCloudStateRef.current = false;
         recordSyncFailure(err, 'Google Drive restore failed.');
       }
     },
-    [recordSyncFailure, recordSyncSuccess]
+    [buildCurrentPayload, recordSyncFailure, recordSyncSuccess]
+  );
+
+  const pushCurrentStateToDrive = useCallback(
+    async (options?: { interactive?: boolean; force?: boolean }) => {
+      const payload = buildCurrentPayload();
+      const isLocalEmpty =
+        payload.chats.length === 0 &&
+        payload.folders.length === 0 &&
+        Object.keys(payload.deletedChatIds || {}).length === 0 &&
+        Object.keys(payload.deletedFolderIds || {}).length === 0;
+
+      // Never allow empty local state to overwrite non-empty cloud backups before initial cloud fetch
+      if (!hasHydratedCloudRef.current && isLocalEmpty) {
+        await fetchAndMergeFromDrive(options?.interactive ?? false);
+        return;
+      }
+
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, options);
+        recordSyncSuccess(ts);
+      } catch (err) {
+        recordSyncFailure(err, 'Google Drive sync failed.');
+      }
+    },
+    [buildCurrentPayload, fetchAndMergeFromDrive, recordSyncFailure, recordSyncSuccess]
   );
 
   // On page reload while signed in, silently renew token if needed and fetch-and-merge from Drive
@@ -492,33 +616,53 @@ export function useAppState() {
     })();
   }, [dbLoaded, userProfile.mode, fetchAndMergeFromDrive, recordSyncFailure]);
 
-  // Automatic debounced background sync on chat/folder mutations
+  // Automatic 800ms debounced background sync on chat/folder mutations
   useEffect(() => {
     if (!dbLoaded || userProfile.mode !== 'google' || syncRevision === 0 || !GOOGLE_CLIENT_ID) {
       return;
     }
+    if (!hasHydratedCloudRef.current) {
+      return;
+    }
+    hasPendingSyncRef.current = true;
     const timer = window.setTimeout(() => {
-      void (async () => {
-        setSyncStatus('syncing');
-        setSyncError(null);
-        try {
-          const snapshot = latestStateRef.current;
-          const payload: DriveBackupPayload = {
-            version: 2,
-            exportedAt: Date.now(),
-            chats: snapshot.chats,
-            folders: snapshot.folders,
-            byokSettings: snapshot.byokSettings,
-          };
-          const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, { interactive: false });
-          recordSyncSuccess(ts);
-        } catch (err) {
-          recordSyncFailure(err, 'Google Drive auto-sync failed.');
-        }
-      })();
-    }, 2500);
-    return () => window.clearTimeout(timer);
-  }, [dbLoaded, userProfile.mode, syncRevision, recordSyncFailure, recordSyncSuccess]);
+      pendingSyncTimerRef.current = null;
+      hasPendingSyncRef.current = false;
+      void pushCurrentStateToDrive({ interactive: false });
+    }, SYNC_DEBOUNCE_MS);
+    pendingSyncTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (pendingSyncTimerRef.current === timer) {
+        pendingSyncTimerRef.current = null;
+      }
+    };
+  }, [dbLoaded, userProfile.mode, syncRevision, pushCurrentStateToDrive]);
+
+  // Flush pending debounced sync immediately on tab hide / page unload
+  useEffect(() => {
+    if (userProfile.mode !== 'google' || !GOOGLE_CLIENT_ID) return;
+    const flushPending = () => {
+      if (!hasPendingSyncRef.current || !hasHydratedCloudRef.current) return;
+      if (pendingSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingSyncTimerRef.current);
+        pendingSyncTimerRef.current = null;
+      }
+      hasPendingSyncRef.current = false;
+      void pushCurrentStateToDrive({ interactive: false });
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPending();
+      }
+    };
+    window.addEventListener('pagehide', flushPending);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushPending);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [userProfile.mode, pushCurrentStateToDrive]);
 
   const handleSignInGoogle = useCallback(async () => {
     setSyncError(null);
@@ -537,6 +681,7 @@ export function useAppState() {
 
   const handleSignOut = useCallback(() => {
     clearDriveToken();
+    setLastSyncedHash(null);
     setGoogleToken(null);
     setSessionExpired(false);
     setWorkerUser(null);
@@ -544,26 +689,13 @@ export function useAppState() {
     setSyncStatus('idle');
     setSyncError(null);
     startupSyncAttemptedRef.current = false;
+    hasHydratedCloudRef.current = false;
+    hasPendingSyncRef.current = false;
   }, []);
 
   const handleSyncToDrive = useCallback(async () => {
-    setSyncStatus('syncing');
-    setSyncError(null);
-    try {
-      const snapshot = latestStateRef.current;
-      const payload: DriveBackupPayload = {
-        version: 2,
-        exportedAt: Date.now(),
-        chats: snapshot.chats,
-        folders: snapshot.folders,
-        byokSettings: snapshot.byokSettings,
-      };
-      const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, { interactive: true });
-      recordSyncSuccess(ts);
-    } catch (err) {
-      recordSyncFailure(err, 'Google Drive sync failed.');
-    }
-  }, [recordSyncFailure, recordSyncSuccess]);
+    await pushCurrentStateToDrive({ interactive: true, force: true });
+  }, [pushCurrentStateToDrive]);
 
   const handleRestoreFromDrive = useCallback(async () => {
     await fetchAndMergeFromDrive(true);
