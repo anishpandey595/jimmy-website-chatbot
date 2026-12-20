@@ -93,7 +93,7 @@ export function WelcomeScreen({
                 type="button"
                 onClick={onSignInGoogle}
                 disabled={isSigningIn}
-                className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white transition-all duration-150 hover:bg-[var(--accent-hover)] active:scale-[0.98] disabled:opacity-60"
               >
                 <span>{isSigningIn ? 'Connecting...' : 'Sign in with Google'}</span>
               </button>
@@ -109,7 +109,7 @@ export function WelcomeScreen({
                 key={card.title}
                 type="button"
                 onClick={() => onSelectPrompt(card.prompt)}
-                className="group flex items-start gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]"
+                className="group flex items-start gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-left transition-all duration-150 hover:-translate-y-[1px] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:shadow-sm active:scale-[0.985]"
               >
                 <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-canvas)] text-[var(--text-secondary)] transition-colors group-hover:text-[var(--accent-text)]">
                   <Icon className="h-3.5 w-3.5" />

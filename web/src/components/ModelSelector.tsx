@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, Clock, Gauge } from 'lucide-react';
 import { groupModelsForSelector } from '../services/modelGrouping';
+import { SlidingHighlight, useSlidingHighlight } from './SlidingHighlight';
 import type {
   CapabilityBadge,
   ModelDefinition,
@@ -69,12 +70,21 @@ export function ModelSelector({
 }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const dropdownListRef = useRef<HTMLDivElement>(null);
+  const highlight = useSlidingHighlight(dropdownListRef);
 
   const enabledModels = models.filter((m) => m.enabled);
   const activeModel =
     enabledModels.find((m) => m.id === selectedModelId) ||
     enabledModels[0] ||
     models[0];
+
+  useEffect(() => {
+    if (!open) {
+      highlight.clearHighlight();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   useEffect(() => {
     const onClickOutside = (e: MouseEvent) => {
@@ -123,10 +133,18 @@ export function ModelSelector({
       </button>
 
       {open && (
-        <div className="jimmy-scroll absolute left-0 z-40 mt-2 max-h-[72dvh] w-[300px] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 shadow-xl sm:w-[340px]">
+        <div
+          ref={dropdownListRef}
+          onMouseLeave={highlight.clearHighlight}
+          className="jimmy-scroll liquid-glass-panel liquid-glass-enter absolute left-0 z-40 mt-2 max-h-[72dvh] w-[300px] overflow-y-auto rounded-2xl p-2 sm:w-[340px]"
+        >
+          <SlidingHighlight style={highlight.pillStyle} variant="menu" className="rounded-xl" />
           {grouped.map((group) => (
-            <div key={group.key} className="mb-2 last:mb-0">
-              <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            <div key={group.key} className="relative z-10 mb-2 last:mb-0">
+              <div
+                onMouseEnter={highlight.clearHighlight}
+                className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+              >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
                     group.isPersonalKaggle ? 'bg-emerald-400' : PROVIDER_DOT[group.provider]
@@ -141,14 +159,15 @@ export function ModelSelector({
                     <button
                       key={`${group.key}:${model.id}`}
                       type="button"
+                      {...highlight.bindItem}
                       onClick={() => {
                         onSelectModel(model.id);
                         setOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                      className={`relative z-10 flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
                         isSelected
                           ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                          : 'text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
+                          : 'text-[var(--text-primary)]'
                       }`}
                     >
                       <div className="min-w-0 flex-1">
@@ -175,7 +194,10 @@ export function ModelSelector({
           ))}
 
           {/* Integrated Quota & Context Telemetry (replaces cluttered HUD above composer) */}
-          <div className="mt-2 border-t border-[var(--border-subtle)] px-2.5 pt-2.5 pb-1 text-[11px] text-[var(--text-secondary)]">
+          <div
+            onMouseEnter={highlight.clearHighlight}
+            className="relative z-10 mt-2 border-t border-[var(--border-subtle)] px-2.5 pt-2.5 pb-1 text-[11px] text-[var(--text-secondary)]"
+          >
             {isByokMode ? (
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">

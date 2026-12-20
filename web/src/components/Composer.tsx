@@ -212,7 +212,7 @@ export function Composer({
 
       {/* One Unified Floating Command Composer Card */}
       <div
-        className={`rounded-2xl border bg-[var(--bg-surface)] px-3 pt-2.5 pb-2 shadow-sm transition-colors ${
+        className={`rounded-2xl border bg-[var(--bg-surface)] px-3 pt-2.5 pb-2 shadow-sm transition-all duration-150 ${
           isDragging
             ? 'border-[var(--accent)] ring-2 ring-[var(--accent-ring)]'
             : 'border-[var(--border-subtle)] focus-within:border-[var(--accent)]/60 focus-within:ring-1 focus-within:ring-[var(--accent-ring)]'
@@ -293,7 +293,7 @@ export function Composer({
               onClick={() => fileInputRef.current?.click()}
               title="Attach image, audio, PDF, or code"
               aria-label="Attach file"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
             >
               <Plus className="h-4 w-4" />
             </button>
@@ -301,7 +301,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => setToolMode(activeToolMode === 'image' ? 'chat' : 'image')}
-              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
                 activeToolMode === 'image'
                   ? 'bg-[var(--accent)] text-white'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
@@ -318,7 +318,7 @@ export function Composer({
                     key={ratio}
                     type="button"
                     onClick={() => setAspectRatio(ratio)}
-                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-all duration-150 active:scale-[0.96] ${
                       aspectRatio === ratio
                         ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -333,7 +333,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => setToolMode(activeToolMode === 'pdf' ? 'chat' : 'pdf')}
-              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
                 activeToolMode === 'pdf'
                   ? 'bg-[var(--accent)] text-white'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
@@ -346,7 +346,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => setToolMode(activeToolMode === 'audio' ? 'chat' : 'audio')}
-              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
                 activeToolMode === 'audio'
                   ? 'bg-[var(--accent)] text-white'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
@@ -364,7 +364,7 @@ export function Composer({
                 onClick={toggleVoice}
                 title={isListening ? 'Stop listening' : 'Voice input'}
                 aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
-                className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-all duration-150 active:scale-[0.94] ${
                   isListening
                     ? 'animate-pulse bg-rose-500/15 text-rose-500'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
@@ -391,9 +391,9 @@ export function Composer({
                 disabled={!canSend}
                 title="Send message"
                 aria-label="Send message"
-                className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-all duration-150 ${
                   canSend
-                    ? 'bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] active:scale-95'
+                    ? 'bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] active:scale-[0.94]'
                     : 'cursor-not-allowed bg-[var(--bg-subtle)] text-[var(--text-muted)]'
                 }`}
               >

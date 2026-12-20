@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type RefObject } from 'react';
 import {
   BookOpen,
   Briefcase,
@@ -30,11 +30,17 @@ import {
 } from 'lucide-react';
 import type { SyncStatus } from '../hooks/useAppState';
 import { groupChatsByDate } from '../services/chatGrouping';
+import { resolveIndicatorDotState } from '../services/motionHelpers';
 import {
   getUserInitial,
   isTargetInsideAnyContainer,
   resolveAvatarUrl,
 } from '../services/uiHelpers';
+import {
+  SlidingHighlight,
+  useSlidingHighlight,
+  type SlidingHighlightController,
+} from './SlidingHighlight';
 import type {
   AuthSyncStatus,
   ChatSession,
@@ -112,6 +118,190 @@ function renderFolderIcon(icon: FolderIcon, colorClass: string) {
   }
 }
 
+function SidebarProfilePopover({
+  profile,
+  sessionExpired,
+  syncStatus,
+  resolvedDark,
+  isAdmin,
+  onToggleTheme,
+  onReconnectGoogle,
+  onSyncDrive,
+  onRestoreDrive,
+  onOpenSettingsTab,
+  onOpenAdminPanel,
+  onCloseMenu,
+  onCloseMobile,
+}: {
+  profile: UserProfile;
+  sessionExpired: boolean;
+  syncStatus: SyncStatus;
+  resolvedDark: boolean;
+  isAdmin: boolean;
+  onToggleTheme: () => void;
+  onReconnectGoogle?: () => void;
+  onSyncDrive: () => void;
+  onRestoreDrive: () => void;
+  onOpenSettingsTab: (tab: 'profile' | 'voice' | 'keys' | 'kaggle' | 'sync') => void;
+  onOpenAdminPanel: () => void;
+  onCloseMenu: () => void;
+  onCloseMobile: () => void;
+}) {
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const popHl = useSlidingHighlight(popoverRef);
+
+  return (
+    <div
+      ref={popoverRef}
+      role="menu"
+      onMouseLeave={popHl.clearHighlight}
+      className="liquid-glass-panel liquid-glass-enter absolute right-2 bottom-16 left-2 z-[60] origin-bottom rounded-xl p-1.5 text-xs"
+    >
+      <SlidingHighlight style={popHl.pillStyle} variant="menu" className="rounded-lg" />
+
+      <button
+        type="button"
+        {...popHl.bindItem}
+        onClick={() => {
+          onToggleTheme();
+          onCloseMenu();
+        }}
+        className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors"
+      >
+        {resolvedDark ? (
+          <Sun className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        ) : (
+          <Moon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        )}
+        <span>{resolvedDark ? 'Switch to Day Mode' : 'Switch to Night Mode'}</span>
+      </button>
+
+      {profile.mode === 'google' && (
+        <>
+          {sessionExpired && onReconnectGoogle ? (
+            <button
+              type="button"
+              {...popHl.bindItem}
+              onClick={() => {
+                onReconnectGoogle();
+                onCloseMenu();
+              }}
+              className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-amber-600 transition-colors dark:text-amber-300"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Reconnect Google</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              {...popHl.bindItem}
+              onClick={() => {
+                onSyncDrive();
+                onCloseMenu();
+              }}
+              disabled={syncStatus === 'syncing'}
+              className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors disabled:opacity-50"
+            >
+              <Cloud className={`h-3.5 w-3.5 text-[var(--text-muted)] ${syncStatus === 'syncing' ? 'animate-pulse' : ''}`} />
+              <span>Sync to Drive</span>
+            </button>
+          )}
+          <button
+            type="button"
+            {...popHl.bindItem}
+            onClick={() => {
+              onRestoreDrive();
+              onCloseMenu();
+            }}
+            disabled={syncStatus === 'syncing'}
+            className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>Restore from Drive</span>
+          </button>
+        </>
+      )}
+
+      <div
+        onMouseEnter={popHl.clearHighlight}
+        className="relative z-10 my-1 border-t border-[var(--border-subtle)]"
+      />
+
+      <button
+        type="button"
+        {...popHl.bindItem}
+        onClick={() => {
+          onOpenSettingsTab('voice');
+          onCloseMenu();
+          onCloseMobile();
+        }}
+        className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors"
+      >
+        <Volume2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        <span>Voice &amp; Speech</span>
+      </button>
+
+      <button
+        type="button"
+        {...popHl.bindItem}
+        onClick={() => {
+          onOpenSettingsTab('kaggle');
+          onCloseMenu();
+          onCloseMobile();
+        }}
+        className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors"
+      >
+        <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        <span>My Kaggle GPU</span>
+      </button>
+
+      <button
+        type="button"
+        {...popHl.bindItem}
+        onClick={() => {
+          onOpenSettingsTab('keys');
+          onCloseMenu();
+          onCloseMobile();
+        }}
+        className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors"
+      >
+        <KeyRound className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        <span>API Keys (BYOK)</span>
+      </button>
+
+      <button
+        type="button"
+        {...popHl.bindItem}
+        onClick={() => {
+          onOpenSettingsTab('profile');
+          onCloseMenu();
+          onCloseMobile();
+        }}
+        className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] transition-colors"
+      >
+        <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        <span>Settings</span>
+      </button>
+
+      {isAdmin && (
+        <button
+          type="button"
+          {...popHl.bindItem}
+          onClick={() => {
+            onOpenAdminPanel();
+            onCloseMenu();
+            onCloseMobile();
+          }}
+          className="relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left font-medium text-[var(--accent-text)] transition-colors"
+        >
+          <ShieldCheck className="h-3.5 w-3.5" />
+          <span>Admin Panel</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function Sidebar({
   chats,
   folders,
@@ -163,6 +353,10 @@ export function Sidebar({
   // NEVER overwrites the desktop ref and breaks popover button clicks!
   const desktopMenuRef = useRef<HTMLDivElement>(null);
   const mobileMenuRef = useRef<HTMLDivElement>(null);
+  const desktopChatListRef = useRef<HTMLDivElement>(null);
+  const mobileChatListRef = useRef<HTMLDivElement>(null);
+  const desktopChatHl = useSlidingHighlight(desktopChatListRef);
+  const mobileChatHl = useSlidingHighlight(mobileChatListRef);
 
   const avatarUrl = resolveAvatarUrl(profile.picture);
 
@@ -270,20 +464,31 @@ export function Sidebar({
           ? 'bg-rose-500'
           : 'bg-emerald-500';
 
-  const renderChatRow = (chat: ChatSession) => {
+  const renderChatRow = (chat: ChatSession, chatHl: SlidingHighlightController) => {
     const isActive = chat.id === activeChatId;
     const isEditing = editingChatId === chat.id;
     const isMoving = movingChatId === chat.id;
+    const dotState = resolveIndicatorDotState({
+      isActive,
+      isHovered: chatHl.hoveredKey === chat.id,
+    });
+    const dotClass =
+      dotState === 'active'
+        ? 'bg-[var(--accent)] scale-100 opacity-100'
+        : dotState === 'hover'
+          ? 'bg-[var(--text-secondary)] scale-100 opacity-75'
+          : 'bg-transparent scale-0 opacity-0';
 
     return (
-      <div key={chat.id} className="relative">
+      <div key={chat.id} className="relative z-10">
         <div
           draggable={!isEditing}
           onDragStart={(e) => handleDragStart(e, chat.id)}
+          {...(!isEditing ? chatHl.bindKeyedItem(chat.id) : {})}
           className={`group flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
             isActive
               ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
           }`}
         >
           {isEditing ? (
@@ -327,6 +532,10 @@ export function Sidebar({
                 }}
                 className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
               >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full transition-all duration-150 ${dotClass}`}
+                />
                 {chat.pinned && (
                   <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent-text)]" />
                 )}
@@ -413,7 +622,11 @@ export function Sidebar({
     );
   };
 
-  const renderSidebarContent = (instanceMenuRef: typeof desktopMenuRef) => (
+  const renderSidebarContent = (
+    instanceMenuRef: typeof desktopMenuRef,
+    instanceChatListRef: RefObject<HTMLDivElement | null>,
+    chatHl: SlidingHighlightController
+  ) => (
     <div
       className="flex h-full w-[268px] flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--text-primary)]"
       style={{
@@ -480,11 +693,20 @@ export function Sidebar({
       </div>
 
       {/* Folders + Date-Grouped Chat History */}
-      <div className="jimmy-scroll flex-1 overflow-y-auto px-2 py-1">
+      <div
+        ref={instanceChatListRef}
+        onMouseLeave={chatHl.clearHighlight}
+        className="jimmy-scroll relative flex-1 overflow-y-auto px-2 py-1"
+      >
+        <SlidingHighlight style={chatHl.pillStyle} variant="sidebar" className="rounded-lg" />
+
         {/* Folders Section */}
         {(folders.length > 0 || showNewFolder) && (
-          <div className="mb-3">
-            <div className="mb-1 flex items-center justify-between px-2">
+          <div className="relative z-10 mb-3">
+            <div
+              onMouseEnter={chatHl.clearHighlight}
+              className="mb-1 flex items-center justify-between px-2"
+            >
               <span className="text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
                 Folders
               </span>
@@ -584,7 +806,10 @@ export function Sidebar({
                     isDragTarget ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]' : ''
                   }`}
                 >
-                  <div className="group flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] hover:bg-[var(--bg-surface-hover)]">
+                  <div
+                    onMouseEnter={chatHl.clearHighlight}
+                    className="group flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] hover:bg-[var(--bg-surface-hover)]"
+                  >
                     <button
                       type="button"
                       onClick={() => onToggleFolderCollapsed(folder.id)}
@@ -671,7 +896,7 @@ export function Sidebar({
                           Drop a chat here
                         </p>
                       ) : (
-                        folderChats.map(renderChatRow)
+                        folderChats.map((chat) => renderChatRow(chat, chatHl))
                       )}
                     </div>
                   )}
@@ -683,7 +908,10 @@ export function Sidebar({
 
         {/* If no folders exist yet, show compact "+ Folder" trigger next to first section */}
         {folders.length === 0 && !showNewFolder && (
-          <div className="mb-1 flex justify-end px-2">
+          <div
+            onMouseEnter={chatHl.clearHighlight}
+            className="relative z-10 mb-1 flex justify-end px-2"
+          >
             <button
               type="button"
               onClick={() => setShowNewFolder(true)}
@@ -713,11 +941,16 @@ export function Sidebar({
             </p>
           ) : (
             groupedChats.map((group) => (
-              <div key={group.key}>
-                <div className="px-2.5 pb-1 text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+              <div key={group.key} className="relative z-10">
+                <div
+                  onMouseEnter={chatHl.clearHighlight}
+                  className="px-2.5 pb-1 text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase"
+                >
                   {group.label}
                 </div>
-                <div className="space-y-0.5">{group.chats.map(renderChatRow)}</div>
+                <div className="space-y-0.5">
+                  {group.chats.map((chat) => renderChatRow(chat, chatHl))}
+                </div>
               </div>
             ))
           )}
@@ -727,138 +960,21 @@ export function Sidebar({
       {/* Single Sleek Bottom Profile & Settings Row */}
       <div ref={instanceMenuRef} className="relative border-t border-[var(--border-subtle)] p-2">
         {menuOpen && (
-          <div
-            role="menu"
-            className="absolute right-2 bottom-16 left-2 z-[60] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-xs shadow-xl"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                onToggleTheme();
-                setMenuOpen(false);
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-            >
-              {resolvedDark ? (
-                <Sun className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              ) : (
-                <Moon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              )}
-              <span>{resolvedDark ? 'Switch to Day Mode' : 'Switch to Night Mode'}</span>
-            </button>
-
-            {profile.mode === 'google' && (
-              <>
-                {sessionExpired && onReconnectGoogle ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onReconnectGoogle();
-                      setMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-amber-600 hover:bg-amber-500/10 dark:text-amber-300"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Reconnect Google</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSyncDrive();
-                      setMenuOpen(false);
-                    }}
-                    disabled={syncStatus === 'syncing'}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
-                  >
-                    <Cloud className={`h-3.5 w-3.5 text-[var(--text-muted)] ${syncStatus === 'syncing' ? 'animate-pulse' : ''}`} />
-                    <span>Sync to Drive</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRestoreDrive();
-                    setMenuOpen(false);
-                  }}
-                  disabled={syncStatus === 'syncing'}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
-                >
-                  <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>Restore from Drive</span>
-                </button>
-              </>
-            )}
-
-            <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSettingsTab('voice');
-                setMenuOpen(false);
-                onCloseMobile();
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-            >
-              <Volume2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span>Voice &amp; Speech</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSettingsTab('kaggle');
-                setMenuOpen(false);
-                onCloseMobile();
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span>My Kaggle GPU</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSettingsTab('keys');
-                setMenuOpen(false);
-                onCloseMobile();
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-            >
-              <KeyRound className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span>API Keys (BYOK)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSettingsTab('profile');
-                setMenuOpen(false);
-                onCloseMobile();
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-            >
-              <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span>Settings</span>
-            </button>
-
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => {
-                  onOpenAdminPanel();
-                  setMenuOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>Admin Panel</span>
-              </button>
-            )}
-          </div>
+          <SidebarProfilePopover
+            profile={profile}
+            sessionExpired={sessionExpired}
+            syncStatus={syncStatus}
+            resolvedDark={resolvedDark}
+            isAdmin={isAdmin}
+            onToggleTheme={onToggleTheme}
+            onReconnectGoogle={onReconnectGoogle}
+            onSyncDrive={onSyncDrive}
+            onRestoreDrive={onRestoreDrive}
+            onOpenSettingsTab={onOpenSettingsTab}
+            onOpenAdminPanel={onOpenAdminPanel}
+            onCloseMenu={() => setMenuOpen(false)}
+            onCloseMobile={onCloseMobile}
+          />
         )}
 
         <button
@@ -908,7 +1024,7 @@ export function Sidebar({
           isOpen ? 'w-[268px] overflow-visible' : 'w-0 overflow-hidden'
         }`}
       >
-        {renderSidebarContent(desktopMenuRef)}
+        {renderSidebarContent(desktopMenuRef, desktopChatListRef, desktopChatHl)}
       </aside>
 
       {/* Mobile slide-over drawer (<768px) */}
@@ -928,7 +1044,7 @@ export function Sidebar({
             isOpen ? 'translate-x-0' : '-translate-x-full'
           }`}
         >
-          {renderSidebarContent(mobileMenuRef)}
+          {renderSidebarContent(mobileMenuRef, mobileChatListRef, mobileChatHl)}
         </div>
       </div>
     </>

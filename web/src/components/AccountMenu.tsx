@@ -46,7 +46,7 @@ export function AccountMenu({
           : 'Account & Settings'
       }
       aria-label="Open profile and settings"
-      className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+      className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] transition-all duration-150 hover:scale-[1.04] hover:border-[var(--border-strong)] hover:shadow-[0_0_0_3px_var(--accent-soft)] active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
     >
       <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full">
         {isGoogle && avatarUrl && !imgError ? (
