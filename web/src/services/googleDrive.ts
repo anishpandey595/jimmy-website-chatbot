@@ -13,6 +13,7 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid profile e
 const BACKUP_FOLDER_NAME = 'Jimmy_AI_Backups';
 const BACKUP_FILE_NAME = 'jimmy_ai_backup.json';
 const TOKEN_STORAGE_KEY = 'jimmy_gdrive_token';
+const ENCRYPTED_SESSION_KEY = 'jimmy_encrypted_session_v1';
 const LAST_SYNCED_HASH_KEY = 'jimmy_drive_last_synced_hash_v1';
 const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REFRESH_BUFFER_SEC = 180; // Refresh 3 minutes before expiry
@@ -64,49 +65,168 @@ let inflightRefreshPromise: Promise<string> | null = null;
 let inflightFolderPromise: Promise<string> | null = null;
 let inflightSyncPromise: Promise<number> | null = null;
 let cachedServerAuthEnabled: boolean | null = null;
+let inflightAuthStatusPromise: Promise<boolean> | null = null;
+
+export { ENCRYPTED_SESSION_KEY };
+
+export function getStoredEncryptedSession(): string | null {
+  try {
+    const val = localStorage.getItem(ENCRYPTED_SESSION_KEY);
+    return val && val.startsWith('v1.') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredEncryptedSession(blob: string | null): void {
+  try {
+    if (blob && blob.startsWith('v1.')) {
+      localStorage.setItem(ENCRYPTED_SESSION_KEY, blob);
+    } else {
+      localStorage.removeItem(ENCRYPTED_SESSION_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Extracts `#jimmy_auth=<encrypted_blob>` or `#auth_error=<code>` from window.location.hash
+ * on boot, persists the opaque Worker-encrypted blob in localStorage, and immediately strips
+ * the auth fragment from the address bar via history.replaceState while keeping other hashes (e.g. #/admin).
+ */
+export function consumeAuthHashFromUrl(): { sessionBlob: string | null; authError: string | null } {
+  if (typeof window === 'undefined') {
+    return { sessionBlob: null, authError: null };
+  }
+  const rawHash = window.location.hash || '';
+  if (!rawHash || rawHash === '#') {
+    return { sessionBlob: null, authError: null };
+  }
+
+  const fragment = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+  const hasAuthParam =
+    fragment.includes('jimmy_auth=') || fragment.includes('auth_error=');
+  if (!hasAuthParam) {
+    return { sessionBlob: null, authError: null };
+  }
+
+  let sessionBlob: string | null = null;
+  let authError: string | null = null;
+
+  const parts = fragment.split('&');
+  const kept: string[] = [];
+  for (const part of parts) {
+    if (part.startsWith('jimmy_auth=')) {
+      try {
+        const decoded = decodeURIComponent(part.slice('jimmy_auth='.length));
+        if (decoded.startsWith('v1.')) {
+          sessionBlob = decoded;
+          setStoredEncryptedSession(decoded);
+        }
+      } catch {
+        // Ignore malformed fragment
+      }
+    } else if (part.startsWith('auth_error=')) {
+      try {
+        authError = decodeURIComponent(part.slice('auth_error='.length)) || 'oauth_error';
+      } catch {
+        authError = 'oauth_error';
+      }
+    } else if (part) {
+      kept.push(part);
+    }
+  }
+
+  const nextHash = kept.length > 0 ? `#${kept.join('&')}` : '';
+  try {
+    window.history.replaceState(
+      null,
+      '',
+      `${window.location.pathname}${window.location.search}${nextHash}`
+    );
+  } catch {
+    // Ignore history API restrictions
+  }
+
+  return { sessionBlob, authError };
+}
 
 export function resetServerAuthCache(): void {
   cachedServerAuthEnabled = null;
+  inflightAuthStatusPromise = null;
 }
 
-export async function fetchServerAuthStatus(): Promise<boolean> {
-  if (cachedServerAuthEnabled !== null) return cachedServerAuthEnabled;
+export async function fetchServerAuthStatus(forceRefresh = false): Promise<boolean> {
+  if (!forceRefresh && cachedServerAuthEnabled === true) return true;
   if (!WORKER_URL) {
     cachedServerAuthEnabled = false;
     return false;
   }
-  try {
-    const res = await fetch(`${WORKER_URL}/auth/status`, {
-      method: 'GET',
-      credentials: 'include',
-    });
-    if (!res.ok) {
-      cachedServerAuthEnabled = false;
-      return false;
-    }
-    const data = (await res.json()) as { serverAuthEnabled?: boolean };
-    cachedServerAuthEnabled = Boolean(data.serverAuthEnabled);
-    return cachedServerAuthEnabled;
-  } catch {
-    cachedServerAuthEnabled = false;
-    return false;
+  if (!forceRefresh && inflightAuthStatusPromise) {
+    return inflightAuthStatusPromise;
   }
+
+  const run = async (): Promise<boolean> => {
+    try {
+      const res = await fetch(`${WORKER_URL}/auth/status`, {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        return false;
+      }
+      const data = (await res.json()) as { serverAuthEnabled?: boolean };
+      const enabled = Boolean(data.serverAuthEnabled);
+      if (enabled) {
+        cachedServerAuthEnabled = true;
+      } else {
+        cachedServerAuthEnabled = false;
+      }
+      return enabled;
+    } catch {
+      // Do NOT permanently negative-cache network glitches
+      return false;
+    } finally {
+      inflightAuthStatusPromise = null;
+    }
+  };
+
+  inflightAuthStatusPromise = run();
+  return inflightAuthStatusPromise;
 }
 
 export async function refreshViaServerCookie(): Promise<{
   access_token: string;
   expires_in: number;
   user: UserProfile;
+  sessionMode: 'cookie' | 'header';
 } | null> {
   if (!WORKER_URL) return null;
+  const storedSession = getStoredEncryptedSession();
+  const headers: Record<string, string> = {};
+  if (storedSession) {
+    headers['X-Jimmy-Session'] = storedSession;
+  }
+
   const res = await fetch(`${WORKER_URL}/auth/refresh`, {
     method: 'POST',
     credentials: 'include',
+    headers,
   });
+
   if (res.status === 401) {
-    const err = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
-    if (err.code === 'refresh_revoked') {
+    const err = (await res.json().catch(() => ({}))) as {
+      code?: string;
+      error?: string;
+      clearStoredSession?: boolean;
+    };
+    if (err.code === 'refresh_revoked' || err.clearStoredSession) {
+      setStoredEncryptedSession(null);
       clearDriveToken(false);
+    }
+    if (err.code === 'refresh_revoked') {
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('jimmy:google-session-expired'));
       }
@@ -116,15 +236,23 @@ export async function refreshViaServerCookie(): Promise<{
     }
     return null;
   }
+
   if (!res.ok) {
     return null;
   }
+
   const data = (await res.json()) as {
     access_token?: string;
     expires_in?: number;
     user?: { name?: string; email?: string; picture?: string };
+    sessionMode?: 'cookie' | 'header';
+    session?: string;
   };
   if (!data.access_token) return null;
+
+  if (data.session) {
+    setStoredEncryptedSession(data.session);
+  }
   saveDriveToken(data.access_token, data.expires_in || 3600);
   const profile: UserProfile = {
     mode: 'google',
@@ -136,26 +264,37 @@ export async function refreshViaServerCookie(): Promise<{
     access_token: data.access_token,
     expires_in: Number(data.expires_in || 3600),
     user: profile,
+    sessionMode: data.sessionMode === 'header' ? 'header' : 'cookie',
   };
+}
+
+export const refreshServerSession = refreshViaServerCookie;
+
+export function buildServerLoginUrl(reconsent = false): string {
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://askjimmy.me';
+  const url = new URL(`${WORKER_URL}/auth/login`);
+  url.searchParams.set('return_to', origin);
+  if (reconsent) {
+    url.searchParams.set('reconsent', '1');
+  }
+  return url.toString();
 }
 
 export function startServerGoogleLogin(reconsent = false): void {
   if (!WORKER_URL || typeof window === 'undefined') return;
-  const returnTo = `${window.location.origin}${window.location.pathname}`;
-  const url = new URL(`${WORKER_URL}/auth/login`);
-  url.searchParams.set('return_to', returnTo);
-  if (reconsent) {
-    url.searchParams.set('reconsent', '1');
-  }
-  window.location.href = url.toString();
+  window.location.href = buildServerLoginUrl(reconsent);
 }
 
 export async function logoutServerSession(): Promise<void> {
+  const storedSession = getStoredEncryptedSession();
+  setStoredEncryptedSession(null);
   if (!WORKER_URL) return;
   try {
     await fetch(`${WORKER_URL}/auth/logout`, {
       method: 'POST',
       credentials: 'include',
+      headers: storedSession ? { 'X-Jimmy-Session': storedSession } : undefined,
     });
   } catch {
     // Ignore network errors on logout
@@ -334,7 +473,8 @@ export async function ensureValidGoogleToken(
   }
 
   inflightRefreshPromise = (async () => {
-    const serverEnabled = await fetchServerAuthStatus();
+    const hasHeaderSession = Boolean(getStoredEncryptedSession());
+    const serverEnabled = hasHeaderSession || (await fetchServerAuthStatus());
     if (serverEnabled) {
       const refreshed = await refreshViaServerCookie();
       if (refreshed?.access_token) {
@@ -365,14 +505,21 @@ export async function authorizeGoogleDrive(clientId: string, interactive = true)
     return ensureValidGoogleToken(clientId, true);
   }
 
-  // Try silent refresh first if user previously had a token, otherwise interactive consent
-  const hadPrevious = Boolean(readStoredTokenRecord());
+  // Try silent refresh first if user previously had a token or encrypted session
+  const hadPrevious = Boolean(readStoredTokenRecord() || getStoredEncryptedSession());
   if (hadPrevious) {
     try {
       return await ensureValidGoogleToken(clientId, true);
     } catch {
-      // Fall through to interactive consent
+      // Fall through to interactive auth check below
     }
+  }
+
+  // NEVER open a floating GIS popup when Worker server OAuth is enabled
+  const serverEnabled = await fetchServerAuthStatus(true);
+  if (serverEnabled) {
+    startServerGoogleLogin(false);
+    throw new GoogleSessionExpiredError('Redirecting to Google sign-in...');
   }
 
   return requestGisToken(clientId.trim(), 'consent');

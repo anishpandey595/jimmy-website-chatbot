@@ -419,7 +419,7 @@ export function AdminPanelModal({
           <div className="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200">
             <div className="font-semibold">Permanent Zero-Popup Google OAuth Setup (Admin Note)</div>
             <p className="mt-1">
-              <code>GOOGLE_CLIENT_SECRET</code> is not yet configured on the Worker, so clients are using GIS fallback.
+              <code>GOOGLE_CLIENT_SECRET</code> is missing or empty on the Worker (check <code>/auth/status</code> diagnostics), so clients are using GIS fallback.
               Run <code>npx wrangler secret put GOOGLE_CLIENT_SECRET</code> in <code>workers/jimmy-api-proxy/</code> and
               add <code>https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev/auth/callback</code> as an Authorized
               Redirect URI in Google Cloud Console.

@@ -25,8 +25,10 @@ import {
 import {
   clearDriveToken,
   computePayloadContentHash,
+  consumeAuthHashFromUrl,
   fetchServerAuthStatus,
   getSavedDriveToken,
+  getStoredEncryptedSession,
   getTokenExpiresAt,
   GoogleSessionExpiredError,
   logoutServerSession,
@@ -142,10 +144,29 @@ export function useAppState() {
   };
 
   const startupSyncAttemptedRef = useRef(false);
+  const hashCapturedRef = useRef(false);
+  const capturedHashSessionRef = useRef<string | null>(null);
+  const capturedHashErrorRef = useRef<string | null>(null);
   const isApplyingCloudStateRef = useRef(false);
   const hasHydratedCloudRef = useRef(false);
   const pendingSyncTimerRef = useRef<number | null>(null);
   const hasPendingSyncRef = useRef(false);
+
+  // Immediately strip `#jimmy_auth=...` or `#auth_error=...` from the URL bar on boot
+  useEffect(() => {
+    if (hashCapturedRef.current) return;
+    hashCapturedRef.current = true;
+    const { sessionBlob, authError } = consumeAuthHashFromUrl();
+    if (sessionBlob) {
+      capturedHashSessionRef.current = sessionBlob;
+      setSessionExpired(false);
+      setSyncError(null);
+    }
+    if (authError) {
+      capturedHashErrorRef.current = authError;
+      setSyncError(`Google sign-in error: ${authError}`);
+    }
+  }, []);
 
   const markDirty = useCallback(() => {
     if (isApplyingCloudStateRef.current) return;
@@ -277,7 +298,8 @@ export function useAppState() {
 
   // Proactive silent refresh at (expires_in - 300s) and on tab wake (visibilitychange)
   useEffect(() => {
-    if (!googleToken || !GOOGLE_CLIENT_ID || !serverAuthEnabled) return;
+    const hasHeaderSession = Boolean(getStoredEncryptedSession());
+    if (!googleToken || !GOOGLE_CLIENT_ID || (!serverAuthEnabled && !hasHeaderSession)) return;
 
     const triggerSilentRefresh = () => {
       void refreshViaServerCookie()
@@ -633,7 +655,7 @@ export function useAppState() {
     [buildCurrentPayload, fetchAndMergeFromDrive, recordSyncFailure, recordSyncSuccess]
   );
 
-  // Startup session bootstrap: check server OAuth cookie silently (<400ms target), then hydrate Drive
+  // Startup session bootstrap: check server OAuth cookie / X-Jimmy-Session silently, then hydrate Drive
   useEffect(() => {
     if (!dbLoaded) return;
     if (startupSyncAttemptedRef.current) return;
@@ -641,10 +663,12 @@ export function useAppState() {
 
     void (async () => {
       try {
+        const hadHashSession = Boolean(capturedHashSessionRef.current);
+        const hasStoredSession = Boolean(getStoredEncryptedSession());
         const srvEnabled = await fetchServerAuthStatus();
-        setServerAuthEnabled(srvEnabled);
+        setServerAuthEnabled(srvEnabled || hadHashSession || hasStoredSession);
 
-        if (srvEnabled) {
+        if (srvEnabled || hadHashSession || hasStoredSession) {
           const refreshed = await refreshViaServerCookie().catch((err) => {
             if (err instanceof GoogleSessionExpiredError) {
               setSessionExpired(true);
@@ -652,10 +676,12 @@ export function useAppState() {
             return null;
           });
           if (refreshed?.access_token) {
+            setServerAuthEnabled(true);
             setGoogleToken(refreshed.access_token);
             setTokenExpiresInSec(refreshed.expires_in);
             setUserProfile(refreshed.user);
             setSessionExpired(false);
+            setSyncError(null);
             setIsInitializingAuth(false);
             await Promise.all([
               refreshWorkerUser(refreshed.access_token),
@@ -740,12 +766,13 @@ export function useAppState() {
     setUserProfile({ mode: 'guest', name: 'Guest' });
   }, []);
 
-  const handleSignInGoogle = useCallback(async () => {
+  const handleSignInGoogle = useCallback(async (options?: { reconsent?: boolean }) => {
     setSyncError(null);
-    const srvEnabled = await fetchServerAuthStatus();
+    // Always fetch fresh status so a stale initial `false` can NEVER launch the GIS popup
+    const srvEnabled = await fetchServerAuthStatus(true);
     setServerAuthEnabled(srvEnabled);
     if (srvEnabled) {
-      startServerGoogleLogin(sessionExpired);
+      startServerGoogleLogin(Boolean(options?.reconsent));
       return;
     }
 
@@ -760,7 +787,11 @@ export function useAppState() {
     } catch (err) {
       recordSyncFailure(err, 'Google Sign-In failed.');
     }
-  }, [fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser, sessionExpired]);
+  }, [fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser]);
+
+  const handleReconnectGoogle = useCallback(async () => {
+    await handleSignInGoogle({ reconsent: false });
+  }, [handleSignInGoogle]);
 
   const handleSignOut = useCallback(() => {
     void logoutServerSession();
@@ -851,6 +882,7 @@ export function useAppState() {
     deleteFolder,
     handleContinueAsGuest,
     handleSignInGoogle,
+    handleReconnectGoogle,
     handleSignOut,
     handleSyncToDrive,
     handleRestoreFromDrive,

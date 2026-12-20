@@ -24,12 +24,15 @@ interface OAuthTempPayload {
   codeVerifier: string;
   returnTo: string;
   createdAt: number;
+  forcedConsent?: boolean;
 }
 
-const SESSION_COOKIE_NAME = 'jimmy_session';
+export const SESSION_COOKIE_NAME = 'jimmy_session';
+export const SESSION_HEADER_NAME = 'X-Jimmy-Session';
 const OAUTH_TMP_COOKIE_NAME = 'jimmy_oauth_tmp';
 const SESSION_MAX_AGE_SEC = 15552000; // 180 days
 const OAUTH_TMP_MAX_AGE_SEC = 600; // 10 minutes
+const MAX_SESSION_BLOB_LEN = 8192;
 const OAUTH_SCOPES = 'openid email profile https://www.googleapis.com/auth/drive.file';
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -51,8 +54,7 @@ function base64UrlToBytes(str: string): Uint8Array {
 }
 
 function randomBase64Url(byteLength: number): string {
-  const buf = crypto.getRandomValues(new Uint8Array(byteLength));
-  return bytesToBase64Url(buf);
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(byteLength)));
 }
 
 async function computePkceChallenge(verifier: string): Promise<string> {
@@ -80,15 +82,17 @@ async function encryptCookieValue(payload: unknown, secret: string): Promise<str
   return 'v1.' + bytesToBase64Url(combined);
 }
 
-async function decryptCookieValue<T>(value: string | undefined, secret: string): Promise<T | null> {
-  if (!value || !value.startsWith('v1.') || !secret) return null;
+async function decryptCookieValue<T>(value: string | undefined | null, secret: string): Promise<T | null> {
+  if (!value || !value.startsWith('v1.') || !secret || value.length > MAX_SESSION_BLOB_LEN) return null;
   try {
     const bytes = base64UrlToBytes(value.slice(3));
     if (bytes.length <= 12) return null;
-    const iv = bytes.slice(0, 12);
-    const data = bytes.slice(12);
     const key = await importAesKey(secret);
-    const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: bytes.slice(0, 12) },
+      key,
+      bytes.slice(12)
+    );
     return JSON.parse(new TextDecoder().decode(decrypted)) as T;
   } catch {
     return null;
@@ -114,6 +118,7 @@ function resolveSafeReturnTo(raw: string | null, allowedOrigins: string[]): stri
   try {
     const parsed = new URL(raw);
     if (allowedOrigins.includes(parsed.origin)) {
+      parsed.hash = '';
       return parsed.toString();
     }
   } catch {
@@ -134,6 +139,35 @@ export function isServerAuthEnabled(env: AuthEnv): boolean {
   return Boolean((env.GOOGLE_CLIENT_SECRET || '').trim() && getCookieSecret(env));
 }
 
+function redirectResponse(location: string, cookies: string[] = []): Response {
+  const headers = new Headers({ Location: location, 'Cache-Control': 'no-store' });
+  for (const c of cookies) headers.append('Set-Cookie', c);
+  return new Response(null, { status: 302, headers });
+}
+
+/**
+ * Reads the encrypted session: HttpOnly cookie FIRST, then `X-Jimmy-Session` header
+ * (for browsers that block third-party cookies on askjimmy.me -> *.workers.dev).
+ */
+async function readSession(
+  request: Request,
+  secret: string
+): Promise<{ session: StoredSessionPayload | null; mode: 'cookie' | 'header' | 'none'; hadCredential: boolean }> {
+  const cookies = parseCookies(request.headers.get('Cookie'));
+  const cookieBlob = cookies[SESSION_COOKIE_NAME];
+  const headerBlob = (request.headers.get(SESSION_HEADER_NAME) || '').trim();
+
+  if (cookieBlob) {
+    const fromCookie = await decryptCookieValue<StoredSessionPayload>(cookieBlob, secret);
+    if (fromCookie?.refreshToken) return { session: fromCookie, mode: 'cookie', hadCredential: true };
+  }
+  if (headerBlob) {
+    const fromHeader = await decryptCookieValue<StoredSessionPayload>(headerBlob, secret);
+    if (fromHeader?.refreshToken) return { session: fromHeader, mode: 'header', hadCredential: true };
+  }
+  return { session: null, mode: 'none', hadCredential: Boolean(cookieBlob || headerBlob) };
+}
+
 export async function handleAuthRoute(
   request: Request,
   url: URL,
@@ -144,40 +178,51 @@ export async function handleAuthRoute(
 ): Promise<Response | null> {
   if (!url.pathname.startsWith('/auth/')) return null;
 
-  const json = (data: unknown, status: number, extraHeaders?: HeadersInit) => {
+  const json = (data: unknown, status: number, setCookies: string[] = []) => {
     const headers = new Headers({
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
       ...secHeaders,
     });
-    if (extraHeaders) {
-      new Headers(extraHeaders).forEach((v, k) => headers.append(k, v));
-    }
+    for (const c of setCookies) headers.append('Set-Cookie', c);
     return new Response(JSON.stringify(data), { status, headers });
   };
 
-  // GET /auth/status
+  const clientSecret = (env.GOOGLE_CLIENT_SECRET || '').trim();
+  const cookieSecret = getCookieSecret(env);
+
+  // GET /auth/status (boolean diagnostics only — never values)
   if (url.pathname === '/auth/status' && request.method === 'GET') {
     return json(
       {
         serverAuthEnabled: isServerAuthEnabled(env),
+        diagnostics: {
+          clientSecretConfigured: Boolean(clientSecret),
+          encryptionKeyConfigured: Boolean(cookieSecret),
+          clientIdConfigured: Boolean((env.GOOGLE_CLIENT_ID || '').trim()),
+        },
       },
       200
     );
   }
 
-  // POST /auth/logout
+  // POST /auth/logout — clears cookie and best-effort revokes the Google grant
   if (url.pathname === '/auth/logout' && request.method === 'POST') {
-    const headers = new Headers({
-      'Content-Type': 'application/json',
-      ...secHeaders,
-    });
-    headers.append('Set-Cookie', buildSessionCookie('', 0));
-    headers.append('Set-Cookie', buildTempCookie('', 0));
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+    if (cookieSecret) {
+      const { session } = await readSession(request, cookieSecret);
+      if (session?.refreshToken) {
+        await fetch('https://oauth2.googleapis.com/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: session.refreshToken }),
+        }).catch(() => undefined);
+      }
+    }
+    return json({ ok: true, clearStoredSession: true }, 200, [
+      buildSessionCookie('', 0),
+      buildTempCookie('', 0),
+    ]);
   }
-
-  const clientSecret = (env.GOOGLE_CLIENT_SECRET || '').trim();
-  const cookieSecret = getCookieSecret(env);
 
   if (!clientSecret || !cookieSecret) {
     return json(
@@ -193,28 +238,21 @@ export async function handleAuthRoute(
   if (url.pathname === '/auth/login' && request.method === 'GET') {
     const returnTo = resolveSafeReturnTo(url.searchParams.get('return_to'), allowedOrigins);
     const reconsent = url.searchParams.get('reconsent') === '1';
-    const cookies = parseCookies(request.headers.get('Cookie'));
-    const existingSession = await decryptCookieValue<StoredSessionPayload>(
-      cookies[SESSION_COOKIE_NAME],
-      cookieSecret
-    );
+    const { session: existing } = await readSession(request, cookieSecret);
+    // Only force the consent screen when explicitly asked or when we hold no refresh token yet
+    const forceConsent = reconsent || !existing?.refreshToken;
 
     const state = randomBase64Url(16);
     const codeVerifier = randomBase64Url(32);
     const codeChallenge = await computePkceChallenge(codeVerifier);
+    const encryptedTmp = await encryptCookieValue(
+      { state, codeVerifier, returnTo, createdAt: Date.now(), forcedConsent: forceConsent } satisfies OAuthTempPayload,
+      cookieSecret
+    );
 
-    const tmpPayload: OAuthTempPayload = {
-      state,
-      codeVerifier,
-      returnTo,
-      createdAt: Date.now(),
-    };
-    const encryptedTmp = await encryptCookieValue(tmpPayload, cookieSecret);
-
-    const redirectUri = `${url.origin}/auth/callback`;
     const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     authUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID.trim());
-    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('redirect_uri', `${url.origin}/auth/callback`);
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('scope', OAUTH_SCOPES);
     authUrl.searchParams.set('access_type', 'offline');
@@ -222,40 +260,25 @@ export async function handleAuthRoute(
     authUrl.searchParams.set('code_challenge', codeChallenge);
     authUrl.searchParams.set('code_challenge_method', 'S256');
     authUrl.searchParams.set('state', state);
-
-    // Only force consent when explicitly requested or no valid refresh cookie exists yet
-    if (reconsent || !existingSession?.refreshToken) {
+    if (forceConsent) {
       authUrl.searchParams.set('prompt', 'select_account consent');
     }
 
-    const headers = new Headers({
-      Location: authUrl.toString(),
-      'Cache-Control': 'no-store',
-    });
-    headers.append('Set-Cookie', buildTempCookie(encryptedTmp, OAUTH_TMP_MAX_AGE_SEC));
-    return new Response(null, { status: 302, headers });
+    return redirectResponse(authUrl.toString(), [buildTempCookie(encryptedTmp, OAUTH_TMP_MAX_AGE_SEC)]);
   }
 
   // GET /auth/callback
   if (url.pathname === '/auth/callback' && request.method === 'GET') {
     const cookies = parseCookies(request.headers.get('Cookie'));
-    const tmp = await decryptCookieValue<OAuthTempPayload>(
-      cookies[OAUTH_TMP_COOKIE_NAME],
-      cookieSecret
-    );
-
-    const fallbackReturn = allowedOrigins[0] || 'https://askjimmy.me';
-    const returnTo = tmp ? resolveSafeReturnTo(tmp.returnTo, allowedOrigins) : fallbackReturn;
+    const tmp = await decryptCookieValue<OAuthTempPayload>(cookies[OAUTH_TMP_COOKIE_NAME], cookieSecret);
+    const returnTo = tmp
+      ? resolveSafeReturnTo(tmp.returnTo, allowedOrigins)
+      : allowedOrigins[0] || 'https://askjimmy.me';
+    const failTo = (code: string) =>
+      redirectResponse(`${returnTo}#auth_error=${encodeURIComponent(code)}`, [buildTempCookie('', 0)]);
 
     const oauthError = url.searchParams.get('error');
-    if (oauthError) {
-      const headers = new Headers({
-        Location: `${returnTo}#auth_error=${encodeURIComponent(oauthError)}`,
-        'Cache-Control': 'no-store',
-      });
-      headers.append('Set-Cookie', buildTempCookie('', 0));
-      return new Response(null, { status: 302, headers });
-    }
+    if (oauthError) return failTo(oauthError);
 
     const code = url.searchParams.get('code') || '';
     const state = url.searchParams.get('state') || '';
@@ -266,15 +289,9 @@ export async function handleAuthRoute(
       tmp.state !== state ||
       Date.now() - tmp.createdAt > OAUTH_TMP_MAX_AGE_SEC * 1000
     ) {
-      const headers = new Headers({
-        Location: `${returnTo}#auth_error=invalid_oauth_state`,
-        'Cache-Control': 'no-store',
-      });
-      headers.append('Set-Cookie', buildTempCookie('', 0));
-      return new Response(null, { status: 302, headers });
+      return failTo('invalid_oauth_state');
     }
 
-    const redirectUri = `${url.origin}/auth/callback`;
     const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -284,87 +301,56 @@ export async function handleAuthRoute(
         code,
         code_verifier: tmp.codeVerifier,
         grant_type: 'authorization_code',
-        redirect_uri: redirectUri,
+        redirect_uri: `${url.origin}/auth/callback`,
       }),
     });
+    if (!tokenRes.ok) return failTo('token_exchange_failed');
 
-    if (!tokenRes.ok) {
-      const headers = new Headers({
-        Location: `${returnTo}#auth_error=token_exchange_failed`,
-        'Cache-Control': 'no-store',
-      });
-      headers.append('Set-Cookie', buildTempCookie('', 0));
-      return new Response(null, { status: 302, headers });
-    }
+    const tokenData = (await tokenRes.json()) as { access_token?: string; refresh_token?: string };
+    if (!tokenData.access_token) return failTo('missing_access_token');
 
-    const tokenData = (await tokenRes.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-
-    if (!tokenData.access_token) {
-      const headers = new Headers({
-        Location: `${returnTo}#auth_error=missing_access_token`,
-        'Cache-Control': 'no-store',
-      });
-      headers.append('Set-Cookie', buildTempCookie('', 0));
-      return new Response(null, { status: 302, headers });
-    }
-
-    const existingSession = await decryptCookieValue<StoredSessionPayload>(
-      cookies[SESSION_COOKIE_NAME],
-      cookieSecret
-    );
-    const refreshToken = tokenData.refresh_token || existingSession?.refreshToken || '';
+    // Preserve an existing valid refresh token if Google omits it on a re-login
+    const { session: existing } = await readSession(request, cookieSecret);
+    const refreshToken = tokenData.refresh_token || existing?.refreshToken || '';
 
     if (!refreshToken) {
-      // Force reconsent if Google didn't issue a refresh token and we don't have one
+      if (tmp.forcedConsent) {
+        // Consent was already forced and Google still issued no refresh token — stop, don't loop
+        return failTo('no_refresh_token');
+      }
       const retryUrl = new URL(`${url.origin}/auth/login`);
       retryUrl.searchParams.set('reconsent', '1');
       retryUrl.searchParams.set('return_to', returnTo);
-      const headers = new Headers({
-        Location: retryUrl.toString(),
-        'Cache-Control': 'no-store',
-      });
-      headers.append('Set-Cookie', buildTempCookie('', 0));
-      return new Response(null, { status: 302, headers });
+      return redirectResponse(retryUrl.toString(), [buildTempCookie('', 0)]);
     }
 
     const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
     const profile = userRes.ok
-      ? ((await userRes.json()) as {
-          sub?: string;
-          name?: string;
-          email?: string;
-          picture?: string;
-        })
+      ? ((await userRes.json()) as { sub?: string; name?: string; email?: string; picture?: string })
       : {};
 
-    const sessionUser: SessionUser = {
-      sub: profile.sub,
-      name: profile.name || profile.email || 'Google User',
-      email: (profile.email || '').toLowerCase().trim(),
-      picture: profile.picture,
-    };
+    const encryptedSession = await encryptCookieValue(
+      {
+        refreshToken,
+        user: {
+          sub: profile.sub,
+          name: profile.name || profile.email || 'Google User',
+          email: (profile.email || '').toLowerCase().trim(),
+          picture: profile.picture,
+        },
+        updatedAt: Date.now(),
+      } satisfies StoredSessionPayload,
+      cookieSecret
+    );
 
-    const sessionPayload: StoredSessionPayload = {
-      refreshToken,
-      user: sessionUser,
-      updatedAt: Date.now(),
-    };
-
-    const encryptedSession = await encryptCookieValue(sessionPayload, cookieSecret);
-
-    const headers = new Headers({
-      Location: returnTo,
-      'Cache-Control': 'no-store',
-    });
-    headers.append('Set-Cookie', buildSessionCookie(encryptedSession, SESSION_MAX_AGE_SEC));
-    headers.append('Set-Cookie', buildTempCookie('', 0));
-    return new Response(null, { status: 302, headers });
+    // Deliver the opaque ciphertext BOTH as HttpOnly cookie AND as a URL fragment
+    // (fragments are never sent to servers; the client strips it immediately on boot).
+    return redirectResponse(`${returnTo}#jimmy_auth=${encodeURIComponent(encryptedSession)}`, [
+      buildSessionCookie(encryptedSession, SESSION_MAX_AGE_SEC),
+      buildTempCookie('', 0),
+    ]);
   }
 
   // POST /auth/refresh
@@ -373,14 +359,17 @@ export async function handleAuthRoute(
       return json({ error: 'Origin not allowed.' }, 403);
     }
 
-    const cookies = parseCookies(request.headers.get('Cookie'));
-    const session = await decryptCookieValue<StoredSessionPayload>(
-      cookies[SESSION_COOKIE_NAME],
-      cookieSecret
-    );
-
-    if (!session?.refreshToken) {
-      return json({ code: 'no_session', error: 'No active session.' }, 401);
+    const { session, mode, hadCredential } = await readSession(request, cookieSecret);
+    if (!session) {
+      return json(
+        {
+          code: 'no_session',
+          error: 'No active session.',
+          clearStoredSession: hadCredential,
+        },
+        401,
+        hadCredential ? [buildSessionCookie('', 0)] : []
+      );
     }
 
     const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -395,36 +384,45 @@ export async function handleAuthRoute(
     });
 
     if (!refreshRes.ok) {
-      const headers = new Headers({
-        'Content-Type': 'application/json',
-        ...secHeaders,
-      });
       if (refreshRes.status === 400 || refreshRes.status === 401) {
-        headers.append('Set-Cookie', buildSessionCookie('', 0));
-        return new Response(
-          JSON.stringify({
+        return json(
+          {
             code: 'refresh_revoked',
             error: 'Google session revoked or expired. Please sign in again.',
-          }),
-          { status: 401, headers }
+            clearStoredSession: true,
+          },
+          401,
+          [buildSessionCookie('', 0)]
         );
       }
-      return new Response(
-        JSON.stringify({
-          code: 'refresh_transient_error',
-          error: `Google token refresh failed (${refreshRes.status}).`,
-        }),
-        { status: 502, headers }
+      return json(
+        { code: 'refresh_transient_error', error: `Google token refresh failed (${refreshRes.status}).` },
+        502
       );
     }
 
     const refreshed = (await refreshRes.json()) as {
       access_token?: string;
       expires_in?: number;
+      refresh_token?: string;
     };
-
     if (!refreshed.access_token) {
-      return json({ code: 'refresh_revoked', error: 'Missing access token from Google.' }, 401);
+      return json(
+        { code: 'refresh_revoked', error: 'Missing access token from Google.', clearStoredSession: true },
+        401,
+        [buildSessionCookie('', 0)]
+      );
+    }
+
+    // Handle (rare) refresh-token rotation by re-issuing the encrypted session
+    let rotatedSession: string | undefined;
+    const setCookies: string[] = [];
+    if (refreshed.refresh_token && refreshed.refresh_token !== session.refreshToken) {
+      rotatedSession = await encryptCookieValue(
+        { ...session, refreshToken: refreshed.refresh_token, updatedAt: Date.now() },
+        cookieSecret
+      );
+      setCookies.push(buildSessionCookie(rotatedSession, SESSION_MAX_AGE_SEC));
     }
 
     return json(
@@ -432,8 +430,11 @@ export async function handleAuthRoute(
         access_token: refreshed.access_token,
         expires_in: Number(refreshed.expires_in || 3600),
         user: session.user,
+        sessionMode: mode,
+        ...(rotatedSession ? { session: rotatedSession } : {}),
       },
-      200
+      200,
+      setCookies
     );
   }
 

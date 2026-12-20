@@ -95,6 +95,7 @@ export function App() {
     deleteFolder,
     handleContinueAsGuest,
     handleSignInGoogle,
+    handleReconnectGoogle,
     handleSignOut,
     handleSyncToDrive,
     handleRestoreFromDrive,
@@ -710,7 +711,7 @@ export function App() {
         hasDriveClientId={Boolean(GOOGLE_CLIENT_ID)}
         onSyncDrive={() => void handleSyncToDrive()}
         onRestoreDrive={() => void handleRestoreFromDrive()}
-        onReconnectGoogle={() => void handleSignInGoogle()}
+        onReconnectGoogle={() => void handleReconnectGoogle()}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-x-hidden">
@@ -822,7 +823,7 @@ export function App() {
             {syncBadge.showReconnect ? (
               <button
                 type="button"
-                onClick={() => void handleSignInGoogle()}
+                onClick={() => void handleReconnectGoogle()}
                 className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
               >
                 <AlertCircle className="h-3.5 w-3.5" />
