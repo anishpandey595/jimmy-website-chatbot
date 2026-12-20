@@ -158,6 +158,7 @@ export function AdminPanelModal({
   const [generatedCellPreview, setGeneratedCellPreview] = useState('');
   const [showCellPreview, setShowCellPreview] = useState(false);
   const [copiedCell, setCopiedCell] = useState(false);
+  const [adminTab, setAdminTab] = useState<'gpu' | 'keys' | 'models' | 'access'>('gpu');
   const prevStateRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -472,26 +473,52 @@ export function AdminPanelModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-xs sm:items-center sm:p-4">
-      <div className="jimmy-scroll max-h-[92dvh] w-full overflow-y-auto rounded-t-3xl border border-[#E3E3E3] bg-white p-5 shadow-2xl dark:border-[#3C4043] dark:bg-[#1E1F20] sm:max-w-3xl sm:rounded-3xl sm:p-6">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="h-5 w-5 text-[#0B57D0] dark:text-[#A8C7FA]" />
-            <h2 className="text-lg font-semibold">Admin Panel • Cloudflare Worker Vault</h2>
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4">
+      <div className="flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xl sm:max-w-4xl sm:rounded-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-[var(--accent-text)]" />
+            <h2 className="text-sm font-semibold">Admin Panel • Worker Vault</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close Admin Panel"
-            className="rounded-full p-2 text-[#5F6368] hover:bg-black/5 dark:text-[#9AA0A6] dark:hover:bg-white/10"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        {loading && <p className="py-8 text-center text-sm text-[#5F6368]">Loading Worker config...</p>}
+        {/* Clean Modular Admin Tabs — ready for Update 2 (Admins & Access) */}
+        <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-2">
+          {(
+            [
+              { id: 'gpu', label: 'Kaggle GPU' },
+              { id: 'keys', label: 'Provider Keys' },
+              { id: 'models', label: 'Models' },
+              { id: 'access', label: 'Access & Quotas' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setAdminTab(t.id)}
+              className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                adminTab === t.id
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="jimmy-scroll flex-1 overflow-y-auto p-5">
+        {loading && <p className="py-8 text-center text-sm text-[var(--text-muted)]">Loading Worker config...</p>}
         {!serverAuthEnabled && (
-          <div className="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200">
+          <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200">
             <div className="font-semibold">Permanent Zero-Popup Google OAuth Setup (Admin Note)</div>
             <p className="mt-1">
               <code>GOOGLE_CLIENT_SECRET</code> is missing or empty on the Worker (check <code>/auth/status</code> diagnostics), so clients are using GIS fallback.
@@ -512,8 +539,8 @@ export function AdminPanelModal({
 
         {config && (
           <div className="space-y-6 text-sm">
-            {/* Kaggle Uncensored GPU — Dedicated 2-Notebook Automation */}
-            <div className="space-y-3 rounded-2xl border border-[#0B57D0]/30 bg-[#F8FAFD] p-4 dark:border-[#A8C7FA]/30 dark:bg-[#131314]">
+            {/* TAB: Kaggle Uncensored GPU — Dedicated 2-Notebook Automation */}
+            <div className={adminTab === 'gpu' ? 'space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4' : 'hidden'}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Cpu className="h-4 w-4 text-[#0B57D0] dark:text-[#A8C7FA]" />
@@ -844,8 +871,8 @@ export function AdminPanelModal({
               </div>
             </div>
 
-            {/* Server-side Encrypted Provider Keys */}
-            <div className="space-y-3">
+            {/* TAB: Server-side Encrypted Provider Keys */}
+            <div className={adminTab === 'keys' ? 'space-y-3' : 'hidden'}>
               <h3 className="text-xs font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
                 Server-Side API Keys (AES-GCM Encrypted in KV • Never Returned Plaintext)
               </h3>
@@ -949,8 +976,8 @@ export function AdminPanelModal({
               </div>
             </div>
 
-            {/* Global Visible Models */}
-            <div>
+            {/* TAB: Global Visible Models */}
+            <div className={adminTab === 'models' ? 'space-y-4' : 'hidden'}>
               <h3 className="mb-2 text-xs font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
                 Global Admin-Hosted Models
               </h3>
@@ -973,8 +1000,9 @@ export function AdminPanelModal({
               </div>
             </div>
 
-            {/* Per-Email Approved Users & Quotas */}
-            <div>
+            {/* TAB: Per-Email Approved Users & Quotas */}
+            <div className={adminTab === 'access' ? 'space-y-5' : 'hidden'}>
+              <div>
               <h3 className="mb-2 text-xs font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
                 Approved Users, Per-Email Models &amp; Daily Quotas
               </h3>
@@ -1192,7 +1220,8 @@ export function AdminPanelModal({
             )}
 
             {/* Global System Prompt */}
-            <div>
+            </div>
+            <div className={adminTab === 'models' ? '' : 'hidden'}>
               <label className="mb-1 block text-xs font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
                 Global System Prompt
               </label>
@@ -1204,11 +1233,11 @@ export function AdminPanelModal({
               />
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-[#E3E3E3] pt-4 dark:border-[#3C4043]">
+            <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] pt-4">
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-full px-4 py-2 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5"
+                className="rounded-lg px-4 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 Close
               </button>
@@ -1216,7 +1245,7 @@ export function AdminPanelModal({
                 type="button"
                 onClick={() => void handleSave()}
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60 dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-60"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>{saving ? 'Saving...' : 'Save to Worker Vault'}</span>
@@ -1224,6 +1253,7 @@ export function AdminPanelModal({
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

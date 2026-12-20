@@ -6,6 +6,7 @@ import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
 import rehypeSanitize from 'rehype-sanitize';
 import {
+  ArrowRight,
   Check,
   ChevronRight,
   Copy,
@@ -14,6 +15,7 @@ import {
   FileAudio,
   FileDown,
   FileText,
+  Image as ImageIcon,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -25,6 +27,7 @@ import {
 import { loadMediaBlob } from '../services/db';
 import { downloadPdfFromMarkdown } from '../services/pdfExport';
 import { parseThinkingContent } from '../services/thinkingParser';
+import { isArtifactOpenInDrawer } from '../services/uiHelpers';
 import type { Message, MessageArtifact } from '../types';
 import { JimmyLogo } from './JimmyLogo';
 
@@ -33,6 +36,8 @@ interface ChatMessageProps {
   isStreaming?: boolean;
   streamingStatus?: string | null;
   isSpeaking?: boolean;
+  isLatestAssistant?: boolean;
+  activeArtifactId?: string | null;
   onRegenerate?: () => void;
   onEditUserMessage?: (messageId: string, newContent: string) => void;
   onToggleSpeak?: (messageId: string, text: string) => void;
@@ -67,16 +72,16 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] dark:border-[#3C4043] dark:bg-[#1E1F20]">
-      <div className="flex items-center justify-between border-b border-[#E3E3E3] bg-[#EFF3F8] px-3.5 py-1.5 text-xs text-[#5F6368] dark:border-[#3C4043] dark:bg-[#282A2C] dark:text-[#C4C7C5]">
+    <div className="my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-xs text-[var(--text-muted)]">
         <span className="font-mono lowercase">{lang}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors hover:bg-black/5 dark:hover:bg-white/10"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-          <span>{copied ? 'Copied' : 'Copy Code'}</span>
+          <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
       <pre className="jimmy-scroll overflow-x-auto p-3.5 text-[13px] leading-relaxed">
@@ -88,10 +93,12 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
 
 function ArtifactCard({
   artifact,
+  isOpenInDrawer = false,
   onOpenArtifact,
   onRegenerateImage,
 }: {
   artifact: MessageArtifact;
+  isOpenInDrawer?: boolean;
   onOpenArtifact?: (artifact: MessageArtifact) => void;
   onRegenerateImage?: (artifact: MessageArtifact) => void;
 }) {
@@ -115,12 +122,53 @@ function ArtifactCard({
     };
   }, [artifact.url, artifact.blobKey]);
 
+  // Collapse matching inline artifact into compact Reference Card when open in right drawer
+  if (isOpenInDrawer) {
+    return (
+      <button
+        type="button"
+        onClick={() => onOpenArtifact?.(artifact)}
+        className="my-2 flex w-full items-center gap-3 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-2.5 text-left transition-colors hover:border-[var(--accent)]"
+      >
+        <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          {artifact.type === 'image' && resolvedUrl ? (
+            <img src={resolvedUrl} alt={artifact.title} className="h-full w-full object-cover" />
+          ) : artifact.type === 'image' ? (
+            <ImageIcon className="h-5 w-5 text-[var(--accent-text)]" />
+          ) : artifact.type === 'pdf' ? (
+            <FileText className="h-5 w-5 text-rose-500" />
+          ) : (
+            <FileAudio className="h-5 w-5 text-emerald-500" />
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-xs font-medium text-[var(--text-primary)]">
+            {artifact.title}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+              {artifact.type === 'image'
+                ? artifact.provider || 'AI Image'
+                : artifact.type === 'pdf'
+                  ? 'A4 PDF'
+                  : artifact.voiceLabel || 'Audio'}
+            </span>
+          </div>
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--accent-text)]">
+          <span>Viewing in panel</span>
+          <ArrowRight className="h-3.5 w-3.5" />
+        </span>
+      </button>
+    );
+  }
+
   if (artifact.type === 'image') {
     return (
-      <div className="my-3 overflow-hidden rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] dark:border-[#3C4043] dark:bg-[#1E1F20]">
+      <div className="my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="relative bg-black/5 dark:bg-black/30">
           {!imgLoaded && resolvedUrl && (
-            <div className="h-64 w-full animate-pulse bg-[#E8F0FE]/60 dark:bg-[#282A2C]" />
+            <div className="h-64 w-full animate-pulse bg-[var(--bg-subtle)]" />
           )}
           {resolvedUrl ? (
             <img
@@ -131,13 +179,13 @@ function ArtifactCard({
               className={`max-h-[420px] w-full cursor-zoom-in object-contain ${imgLoaded ? 'block' : 'hidden'}`}
             />
           ) : (
-            <div className="flex h-40 items-center justify-center text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+            <div className="flex h-40 items-center justify-center text-xs text-[var(--text-muted)]">
               Image available on device where generated
             </div>
           )}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
-          <span className="truncate text-[#5F6368] dark:text-[#9AA0A6]">
+          <span className="truncate text-[var(--text-muted)]">
             {artifact.width || 768}×{artifact.height || 768} • {artifact.provider || 'AI Image'}
           </span>
           <div className="flex items-center gap-1.5">
@@ -145,7 +193,7 @@ function ArtifactCard({
               <button
                 type="button"
                 onClick={() => onOpenArtifact(artifact)}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-black/5 dark:hover:bg-white/10"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>Preview</span>
@@ -155,7 +203,7 @@ function ArtifactCard({
               <button
                 type="button"
                 onClick={() => onRegenerateImage(artifact)}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-black/5 dark:hover:bg-white/10"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>Regenerate</span>
@@ -167,7 +215,7 @@ function ArtifactCard({
                 download={`${artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'image'}.jpg`}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 rounded-full bg-[#0B57D0] px-2.5 py-1 text-white hover:bg-[#0842A0] dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-white hover:bg-[var(--accent-hover)]"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Download</span>
@@ -181,16 +229,16 @@ function ArtifactCard({
 
   if (artifact.type === 'pdf') {
     return (
-      <div className="my-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-3.5 dark:border-[#3C4043] dark:bg-[#1E1F20]">
+      <div className="my-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-500">
             <FileText className="h-5 w-5" />
           </div>
           <div className="min-w-0">
-            <div className="truncate text-sm font-medium text-[#1F1F1F] dark:text-[#E3E3E3]">
+            <div className="truncate text-sm font-medium text-[var(--text-primary)]">
               {artifact.title}
             </div>
-            <div className="text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
+            <div className="text-[11px] text-[var(--text-muted)]">
               Styled A4 PDF Document
             </div>
           </div>
@@ -200,7 +248,7 @@ function ArtifactCard({
             <button
               type="button"
               onClick={() => onOpenArtifact(artifact)}
-              className="inline-flex items-center gap-1 rounded-full border border-[#E3E3E3] px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-[#3C4043] dark:hover:bg-white/10"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
             >
               <ExternalLink className="h-3.5 w-3.5" />
               <span>Preview</span>
@@ -209,7 +257,7 @@ function ArtifactCard({
           <button
             type="button"
             onClick={() => void downloadPdfFromMarkdown(artifact.title, artifact.markdownSource || '')}
-            className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
           >
             <Download className="h-3.5 w-3.5" />
             <span>Download .pdf</span>
@@ -221,11 +269,11 @@ function ArtifactCard({
 
   // Audio artifact
   return (
-    <div className="my-3 space-y-2.5 rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-3.5 dark:border-[#3C4043] dark:bg-[#1E1F20]">
+    <div className="my-3 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <FileAudio className="h-4 w-4 text-emerald-500" />
-          <span className="text-xs font-medium text-[#1F1F1F] dark:text-[#E3E3E3]">
+          <span className="text-xs font-medium text-[var(--text-primary)]">
             {artifact.voiceLabel || 'Generated Audio'}
           </span>
         </div>
@@ -234,7 +282,7 @@ function ArtifactCard({
             value={audioRate}
             onChange={(e) => setAudioRate(Number(e.target.value))}
             aria-label="Audio playback speed"
-            className="rounded-full border border-[#E3E3E3] bg-white px-2 py-0.5 text-[11px] dark:border-[#3C4043] dark:bg-[#131314]"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
           >
             <option value={0.75}>0.75x</option>
             <option value={1}>1x</option>
@@ -245,7 +293,7 @@ function ArtifactCard({
             <a
               href={resolvedUrl}
               download={`${artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'audio'}.wav`}
-              className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
             >
               <Download className="h-3 w-3" />
               <span>.wav</span>
@@ -263,7 +311,7 @@ function ArtifactCard({
           className="h-9 w-full"
         />
       ) : (
-        <p className="text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+        <p className="text-xs text-[var(--text-muted)]">
           Audio blob stored locally on original device.
         </p>
       )}
@@ -276,6 +324,8 @@ export function ChatMessage({
   isStreaming = false,
   streamingStatus,
   isSpeaking = false,
+  isLatestAssistant = false,
+  activeArtifactId = null,
   onRegenerate,
   onEditUserMessage,
   onToggleSpeak,
@@ -421,7 +471,7 @@ export function ChatMessage({
                 <Pencil className="h-3.5 w-3.5" />
               </button>
             )}
-            <div className="rounded-3xl rounded-tr-md bg-[#E8F0FE] px-4 py-2.5 text-[15px] leading-relaxed text-[#1F1F1F] dark:bg-[#282A2C] dark:text-[#E3E3E3]">
+            <div className="rounded-2xl rounded-tr-md border border-[var(--user-bubble-border)] bg-[var(--user-bubble)] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--text-primary)]">
               <p className="whitespace-pre-wrap break-words">{message.content}</p>
             </div>
           </div>
@@ -432,27 +482,27 @@ export function ChatMessage({
 
   return (
     <div className="group flex items-start gap-3 sm:gap-4">
-      <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#F0F4F9] dark:bg-[#1E1F20]">
-        <JimmyLogo size={18} animate={isStreaming} />
+      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <JimmyLogo size={16} animate={isStreaming} />
       </div>
 
       <div className="min-w-0 flex-1">
         {message.isError ? (
-          <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-700 dark:text-rose-300">
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-600 dark:text-rose-300">
             {message.content}
           </div>
         ) : (
-          <div className="jimmy-prose text-[#1F1F1F] dark:text-[#E3E3E3]">
+          <div className="jimmy-prose">
             {parsedAssistant.hasThinking && (
               <div className="mb-3">
                 <button
                   type="button"
                   onClick={() => setThinkExpanded((v) => !v)}
                   aria-expanded={thinkExpanded}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-[#F8FAFD] px-3 py-1 text-xs font-medium text-[#5F6368] transition-colors hover:bg-[#EFF3F8] hover:text-[#1F1F1F] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#9AA0A6] dark:hover:bg-[#282A2C] dark:hover:text-[#E3E3E3]"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   <Sparkles
-                    className={`h-3.5 w-3.5 text-purple-500 dark:text-[#C58AF9] ${
+                    className={`h-3.5 w-3.5 text-[var(--accent-text)] ${
                       parsedAssistant.isThinkingOpen ? 'animate-pulse' : ''
                     }`}
                   />
@@ -460,13 +510,13 @@ export function ChatMessage({
                     {parsedAssistant.isThinkingOpen ? 'Thinking...' : 'Thought process'}
                   </span>
                   <ChevronRight
-                    className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                    className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-200 ${
                       thinkExpanded ? 'rotate-90' : ''
                     }`}
                   />
                 </button>
                 {thinkExpanded && (
-                  <div className="jimmy-scroll mt-2 max-h-72 overflow-y-auto rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-[#444746] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#C4C7C5]">
+                  <div className="jimmy-scroll mt-2 max-h-72 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
                     {parsedAssistant.thinking || 'Reasoning in progress...'}
                   </div>
                 )}
@@ -496,12 +546,12 @@ export function ChatMessage({
                 {cleanAnswer}
               </ReactMarkdown>
             ) : !parsedAssistant.isThinkingOpen ? (
-              <span className="inline-flex items-center gap-1.5 text-sm text-[#5F6368] dark:text-[#9AA0A6]">
-                <span className="h-2 w-2 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
-                <span className="h-2 w-2 animate-bounce rounded-full bg-purple-500 [animation-delay:-0.15s]" />
-                <span className="h-2 w-2 animate-bounce rounded-full bg-rose-500" />
+              <span className="inline-flex items-center gap-1.5 text-sm text-[var(--text-muted)]">
+                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent)] [animation-delay:-0.3s]" />
+                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent)] [animation-delay:-0.15s]" />
+                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent)]" />
                 {streamingStatus && (
-                  <span className="ml-2 text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+                  <span className="ml-2 text-xs text-[var(--text-muted)]">
                     {streamingStatus}
                   </span>
                 )}
@@ -514,6 +564,7 @@ export function ChatMessage({
                   <ArtifactCard
                     key={art.id}
                     artifact={art}
+                    isOpenInDrawer={isArtifactOpenInDrawer(art.id, activeArtifactId)}
                     onOpenArtifact={onOpenArtifact}
                     onRegenerateImage={onRegenerateImage}
                   />
@@ -524,12 +575,18 @@ export function ChatMessage({
         )}
 
         {!isStreaming && cleanAnswer && (
-          <div className="mt-2 flex flex-wrap items-center gap-1 text-[#5F6368] dark:text-[#9AA0A6]">
+          <div
+            className={`mt-2 flex flex-wrap items-center gap-0.5 text-[var(--text-muted)] transition-opacity ${
+              isLatestAssistant
+                ? 'opacity-100'
+                : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100'
+            }`}
+          >
             <button
               type="button"
               onClick={handleCopyMessage}
               title="Copy response"
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors hover:bg-black/5 hover:text-[#1F1F1F] dark:hover:bg-white/10 dark:hover:text-[#E3E3E3]"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
             >
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
               <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -540,7 +597,7 @@ export function ChatMessage({
               onClick={() => void handleExportPdf()}
               disabled={exportingPdf}
               title="Export response as styled PDF"
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors hover:bg-black/5 hover:text-[#1F1F1F] disabled:opacity-50 dark:hover:bg-white/10 dark:hover:text-[#E3E3E3]"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
             >
               <FileDown className="h-3.5 w-3.5" />
               <span>{exportingPdf ? 'Exporting...' : 'Export PDF'}</span>
@@ -551,11 +608,11 @@ export function ChatMessage({
                 type="button"
                 onClick={() => onToggleSpeak(message.id, cleanAnswer)}
                 title={isSpeaking ? 'Stop reading' : 'Read aloud'}
-                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors hover:bg-black/5 hover:text-[#1F1F1F] dark:hover:bg-white/10 dark:hover:text-[#E3E3E3]"
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 {isSpeaking ? (
                   <>
-                    <VolumeX className="h-3.5 w-3.5 text-blue-500" />
+                    <VolumeX className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                     <span>Stop</span>
                   </>
                 ) : (
@@ -572,7 +629,7 @@ export function ChatMessage({
                 type="button"
                 onClick={onRegenerate}
                 title="Regenerate response"
-                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors hover:bg-black/5 hover:text-[#1F1F1F] dark:hover:bg-white/10 dark:hover:text-[#E3E3E3]"
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>Regenerate</span>

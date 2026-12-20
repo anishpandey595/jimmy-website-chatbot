@@ -1,4 +1,4 @@
-import { useMemo, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   BookOpen,
   Briefcase,
@@ -6,13 +6,13 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
-  CloudOff,
   Code2,
   Folder as FolderIconSvg,
   FolderInput,
   FolderPlus,
-  MessageSquare,
+  KeyRound,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
   Pencil,
   Pin,
@@ -25,16 +25,28 @@ import {
   Sun,
   Trash2,
   User,
+  Volume2,
   X,
 } from 'lucide-react';
 import type { SyncStatus } from '../hooks/useAppState';
-import type { ChatSession, Folder, FolderColor, FolderIcon } from '../types';
+import { groupChatsByDate } from '../services/chatGrouping';
+import { getUserInitial, resolveAvatarUrl } from '../services/uiHelpers';
+import type {
+  AuthSyncStatus,
+  ChatSession,
+  Folder,
+  FolderColor,
+  FolderIcon,
+  UserProfile,
+} from '../types';
 
 interface SidebarProps {
   chats: ChatSession[];
   folders: Folder[];
   activeChatId: string | null;
   isOpen: boolean;
+  profile: UserProfile;
+  authSyncStatus: AuthSyncStatus;
   onCloseMobile: () => void;
   onCollapseDesktop: () => void;
   onSelectChat: (id: string) => void;
@@ -47,33 +59,31 @@ interface SidebarProps {
   onRenameFolder: (folderId: string, name: string) => void;
   onToggleFolderCollapsed: (folderId: string) => void;
   onDeleteFolder: (folderId: string) => void;
-  onOpenUserSettings: () => void;
+  onOpenSettingsTab: (tab: 'profile' | 'voice' | 'keys' | 'sync') => void;
   onOpenAdminPanel: () => void;
   isAdmin: boolean;
   resolvedDark: boolean;
   onToggleTheme: () => void;
   syncStatus: SyncStatus;
-  syncError: string | null;
   sessionExpired?: boolean;
   lastSyncedAt: number | null;
-  hasDriveClientId: boolean;
   onSyncDrive: () => void;
   onRestoreDrive: () => void;
   onReconnectGoogle?: () => void;
 }
 
 const FOLDER_COLORS: Record<FolderColor, string> = {
-  blue: 'text-blue-500 dark:text-[#A8C7FA]',
-  purple: 'text-purple-500 dark:text-[#C58AF9]',
+  blue: 'text-indigo-500 dark:text-indigo-400',
+  purple: 'text-violet-500 dark:text-violet-400',
   emerald: 'text-emerald-500 dark:text-emerald-400',
-  amber: 'text-amber-500 dark:text-amber-300',
+  amber: 'text-amber-500 dark:text-amber-400',
   rose: 'text-rose-500 dark:text-rose-400',
   slate: 'text-slate-500 dark:text-slate-400',
 };
 
 const FOLDER_DOTS: Record<FolderColor, string> = {
-  blue: 'bg-blue-500',
-  purple: 'bg-purple-500',
+  blue: 'bg-indigo-500',
+  purple: 'bg-violet-500',
   emerald: 'bg-emerald-500',
   amber: 'bg-amber-500',
   rose: 'bg-rose-500',
@@ -81,7 +91,7 @@ const FOLDER_DOTS: Record<FolderColor, string> = {
 };
 
 function renderFolderIcon(icon: FolderIcon, colorClass: string) {
-  const cls = `h-4 w-4 shrink-0 ${colorClass}`;
+  const cls = `h-3.5 w-3.5 shrink-0 ${colorClass}`;
   switch (icon) {
     case 'code':
       return <Code2 className={cls} />;
@@ -103,6 +113,8 @@ export function Sidebar({
   folders,
   activeChatId,
   isOpen,
+  profile,
+  authSyncStatus,
   onCloseMobile,
   onCollapseDesktop,
   onSelectChat,
@@ -115,16 +127,14 @@ export function Sidebar({
   onRenameFolder,
   onToggleFolderCollapsed,
   onDeleteFolder,
-  onOpenUserSettings,
+  onOpenSettingsTab,
   onOpenAdminPanel,
   isAdmin,
   resolvedDark,
   onToggleTheme,
   syncStatus,
-  syncError,
   sessionExpired = false,
   lastSyncedAt,
-  hasDriveClientId,
   onSyncDrive,
   onRestoreDrive,
   onReconnectGoogle,
@@ -142,6 +152,26 @@ export function Sidebar({
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editFolderName, setEditFolderName] = useState('');
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [imgError, setImgError] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const avatarUrl = resolveAvatarUrl(profile.picture);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [avatarUrl]);
+
+  useEffect(() => {
+    const onOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, []);
 
   const filteredChats = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -177,6 +207,11 @@ export function Sidebar({
     [filteredChats, folders]
   );
 
+  const groupedChats = useMemo(
+    () => groupChatsByDate(uncategorizedChats),
+    [uncategorizedChats]
+  );
+
   const handleDragStart = (e: DragEvent, chatId: string) => {
     e.dataTransfer.setData('text/jimmy-chat-id', chatId);
     e.dataTransfer.effectAllowed = 'move';
@@ -191,6 +226,29 @@ export function Sidebar({
     }
   };
 
+  const syncSubline = (() => {
+    if (profile.mode !== 'google') return 'Local storage';
+    if (syncStatus === 'syncing') return 'Syncing to Drive...';
+    if (sessionExpired || authSyncStatus === 'reauth_required') return 'Reconnect Google';
+    if (syncStatus === 'error') return 'Sync error';
+    if (lastSyncedAt) {
+      return `Synced ${new Date(lastSyncedAt).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      })}`;
+    }
+    return 'Drive connected';
+  })();
+
+  const syncDotClass =
+    profile.mode !== 'google'
+      ? 'bg-slate-400'
+      : syncStatus === 'syncing'
+        ? 'bg-amber-400 animate-pulse'
+        : sessionExpired || authSyncStatus === 'reauth_required' || syncStatus === 'error'
+          ? 'bg-rose-500'
+          : 'bg-emerald-500';
+
   const renderChatRow = (chat: ChatSession) => {
     const isActive = chat.id === activeChatId;
     const isEditing = editingChatId === chat.id;
@@ -201,14 +259,12 @@ export function Sidebar({
         <div
           draggable={!isEditing}
           onDragStart={(e) => handleDragStart(e, chat.id)}
-          className={`group flex items-center gap-2 rounded-full px-3 py-1.5 text-sm transition-colors ${
+          className={`group flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
             isActive
-              ? 'bg-[#E8F0FE] font-medium text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]'
-              : 'text-[#1F1F1F] hover:bg-black/5 dark:text-[#E3E3E3] dark:hover:bg-white/5'
+              ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
           }`}
         >
-          <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-70" />
-
           {isEditing ? (
             <div className="flex flex-1 items-center gap-1">
               <input
@@ -227,7 +283,7 @@ export function Sidebar({
                   setEditingChatId(null);
                 }}
                 autoFocus
-                className="w-full bg-transparent text-sm outline-none"
+                className="w-full bg-transparent text-[13px] text-[var(--text-primary)] outline-none"
               />
               <button
                 type="button"
@@ -248,18 +304,21 @@ export function Sidebar({
                   onSelectChat(chat.id);
                   onCloseMobile();
                 }}
-                className="flex-1 truncate text-left text-[13.5px]"
+                className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
               >
-                {chat.title}
+                {chat.pinned && (
+                  <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent-text)]" />
+                )}
+                <span className="truncate">{chat.title}</span>
               </button>
 
-              <div className="flex shrink-0 items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover:opacity-100">
+              <div className="flex shrink-0 items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100">
                 {folders.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setMovingChatId(isMoving ? null : chat.id)}
                     title="Move to folder"
-                    className="rounded-full p-1 hover:bg-black/10 dark:hover:bg-white/10"
+                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-black/10 hover:text-[var(--text-primary)] dark:hover:bg-white/10"
                   >
                     <FolderInput className="h-3 w-3" />
                   </button>
@@ -268,8 +327,8 @@ export function Sidebar({
                   type="button"
                   onClick={() => onTogglePinChat(chat.id)}
                   title={chat.pinned ? 'Unpin' : 'Pin'}
-                  className={`rounded-full p-1 hover:bg-black/10 dark:hover:bg-white/10 ${
-                    chat.pinned ? 'text-blue-500 dark:text-[#A8C7FA]' : ''
+                  className={`rounded-md p-1 hover:bg-black/10 dark:hover:bg-white/10 ${
+                    chat.pinned ? 'text-[var(--accent-text)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <Pin className="h-3 w-3" />
@@ -281,7 +340,7 @@ export function Sidebar({
                     setEditChatTitle(chat.title);
                   }}
                   title="Rename"
-                  className="rounded-full p-1 hover:bg-black/10 dark:hover:bg-white/10"
+                  className="rounded-md p-1 text-[var(--text-muted)] hover:bg-black/10 hover:text-[var(--text-primary)] dark:hover:bg-white/10"
                 >
                   <Pencil className="h-3 w-3" />
                 </button>
@@ -289,7 +348,7 @@ export function Sidebar({
                   type="button"
                   onClick={() => onDeleteChat(chat.id)}
                   title="Delete"
-                  className="rounded-full p-1 hover:bg-rose-500/15 hover:text-rose-500"
+                  className="rounded-md p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-500"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -299,8 +358,8 @@ export function Sidebar({
         </div>
 
         {isMoving && (
-          <div className="mx-2 mt-1 mb-2 rounded-xl border border-[#E3E3E3] bg-white p-1.5 text-xs shadow-md dark:border-[#3C4043] dark:bg-[#131314]">
-            <div className="px-2 py-1 text-[10px] font-semibold text-[#5F6368] uppercase dark:text-[#9AA0A6]">
+          <div className="mx-1 mt-1 mb-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-xs shadow-lg">
+            <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
               Move to folder
             </div>
             <button
@@ -309,9 +368,9 @@ export function Sidebar({
                 onMoveChatToFolder(chat.id, null);
                 setMovingChatId(null);
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-black/5 dark:hover:bg-white/5"
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
             >
-              <span>Recent (No folder)</span>
+              <span>No folder (Date history)</span>
             </button>
             {folders.map((f) => (
               <button
@@ -321,7 +380,7 @@ export function Sidebar({
                   onMoveChatToFolder(chat.id, f.id);
                   setMovingChatId(null);
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-black/5 dark:hover:bg-white/5"
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
               >
                 {renderFolderIcon(f.icon, FOLDER_COLORS[f.color])}
                 <span className="truncate">{f.name}</span>
@@ -335,21 +394,21 @@ export function Sidebar({
 
   const sidebarContent = (
     <div
-      className="flex h-full w-[285px] flex-col border-r border-[#E3E3E3] bg-[#F0F4F9] text-[#1F1F1F] dark:border-[#3C4043]/60 dark:bg-[#1E1F20] dark:text-[#E3E3E3]"
+      className="flex h-full w-[268px] flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--text-primary)]"
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
       }}
     >
-      {/* Top Row */}
-      <div className="flex items-center justify-between px-3 pt-3 pb-2">
+      {/* Top Action Row */}
+      <div className="flex items-center gap-2 px-3 pt-3 pb-2">
         <button
           type="button"
           onClick={() => {
             onNewChat(null);
             onCloseMobile();
           }}
-          className="inline-flex flex-1 items-center gap-2.5 rounded-full bg-[#E8F0FE] px-4 py-2.5 text-sm font-medium text-[#0B57D0] transition-colors hover:bg-[#D3E3FD] dark:bg-[#282A2C] dark:text-[#E3E3E3] dark:hover:bg-[#333537]"
+          className="inline-flex h-9 flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-3 text-[13px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
         >
           <Plus className="h-4 w-4" />
           <span>New Chat</span>
@@ -360,9 +419,9 @@ export function Sidebar({
           onClick={onCollapseDesktop}
           title="Collapse sidebar"
           aria-label="Collapse sidebar"
-          className="ml-2 hidden h-10 w-10 items-center justify-center rounded-full text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10 md:inline-flex"
+          className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:inline-flex"
         >
-          <PanelLeftClose className="h-5 w-5" />
+          <PanelLeftClose className="h-4 w-4" />
         </button>
 
         <button
@@ -370,28 +429,28 @@ export function Sidebar({
           onClick={onCloseMobile}
           title="Close menu"
           aria-label="Close menu"
-          className="ml-2 inline-flex h-10 w-10 items-center justify-center rounded-full text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10 md:hidden"
+          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:hidden"
         >
-          <X className="h-5 w-5" />
+          <X className="h-4 w-4" />
         </button>
       </div>
 
       {/* Search */}
-      <div className="px-3 py-1.5">
-        <div className="flex items-center gap-2 rounded-full border border-[#E3E3E3] bg-white/80 px-3 py-1.5 text-sm dark:border-[#3C4043] dark:bg-[#131314]/70">
-          <Search className="h-3.5 w-3.5 shrink-0 text-[#5F6368] dark:text-[#9AA0A6]" />
+      <div className="px-3 pb-2">
+        <div className="flex h-8 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs focus-within:border-[var(--accent)]/60">
+          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search chats..."
-            className="w-full bg-transparent text-[16px] outline-none placeholder:text-[#5F6368] dark:placeholder:text-[#9AA0A6] md:text-xs"
+            className="w-full bg-transparent text-[16px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] md:text-xs"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
-              className="text-[#5F6368] hover:text-[#1F1F1F] dark:text-[#9AA0A6] dark:hover:text-white"
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -399,207 +458,223 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Folders + Chats */}
-      <div className="jimmy-scroll flex-1 overflow-y-auto px-2 py-2">
-        {/* Folders Header */}
-        <div className="mb-1 flex items-center justify-between px-2.5">
-          <span className="text-[11px] font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
-            Folders
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowNewFolder((s) => !s)}
-            title="New folder"
-            className="rounded-full p-1 text-[#5F6368] hover:bg-black/5 hover:text-[#1F1F1F] dark:text-[#9AA0A6] dark:hover:bg-white/10 dark:hover:text-white"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-          </button>
-        </div>
+      {/* Folders + Date-Grouped Chat History */}
+      <div className="jimmy-scroll flex-1 overflow-y-auto px-2 py-1">
+        {/* Folders Section */}
+        {(folders.length > 0 || showNewFolder) && (
+          <div className="mb-3">
+            <div className="mb-1 flex items-center justify-between px-2">
+              <span className="text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+                Folders
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowNewFolder((s) => !s)}
+                title="New folder"
+                className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-        {/* New Folder Creator */}
-        {showNewFolder && (
-          <div className="mx-1 mb-3 rounded-2xl border border-[#E3E3E3] bg-white p-2.5 text-xs dark:border-[#3C4043] dark:bg-[#131314]">
-            <input
-              type="text"
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="Folder name (e.g. Coding)"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && newFolderName.trim()) {
-                  onCreateFolder(newFolderName, newFolderColor, newFolderIcon);
-                  setNewFolderName('');
-                  setShowNewFolder(false);
-                }
-              }}
-              className="mb-2 w-full rounded-lg border border-[#E3E3E3] bg-transparent px-2.5 py-1.5 text-[16px] outline-none dark:border-[#3C4043] md:text-xs"
-              autoFocus
-            />
-            <div className="mb-2 flex items-center justify-between">
-              <div className="flex gap-1.5">
-                {(Object.keys(FOLDER_DOTS) as FolderColor[]).map((c) => (
+            {showNewFolder && (
+              <div className="mx-1 mb-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-xs">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder="Folder name..."
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newFolderName.trim()) {
+                      onCreateFolder(newFolderName, newFolderColor, newFolderIcon);
+                      setNewFolderName('');
+                      setShowNewFolder(false);
+                    }
+                  }}
+                  className="mb-2 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[16px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] md:text-xs"
+                  autoFocus
+                />
+                <div className="mb-2 flex items-center justify-between">
+                  <div className="flex gap-1.5">
+                    {(Object.keys(FOLDER_DOTS) as FolderColor[]).map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setNewFolderColor(c)}
+                        className={`h-3.5 w-3.5 rounded-full ${FOLDER_DOTS[c]} ${
+                          newFolderColor === c ? 'ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg-surface)]' : ''
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  <div className="flex gap-0.5">
+                    {(['folder', 'code', 'book', 'sparkles', 'briefcase'] as FolderIcon[]).map((ic) => (
+                      <button
+                        key={ic}
+                        type="button"
+                        onClick={() => setNewFolderIcon(ic)}
+                        className={`rounded-md p-1 ${
+                          newFolderIcon === ic ? 'bg-[var(--accent-soft)]' : ''
+                        }`}
+                      >
+                        {renderFolderIcon(ic, FOLDER_COLORS[newFolderColor])}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex justify-end gap-1.5">
                   <button
-                    key={c}
                     type="button"
-                    onClick={() => setNewFolderColor(c)}
-                    className={`h-4 w-4 rounded-full ${FOLDER_DOTS[c]} ${
-                      newFolderColor === c ? 'ring-2 ring-[#0B57D0] ring-offset-1 dark:ring-[#A8C7FA]' : ''
-                    }`}
-                  />
-                ))}
-              </div>
-              <div className="flex gap-1">
-                {(['folder', 'code', 'book', 'sparkles', 'briefcase'] as FolderIcon[]).map((ic) => (
-                  <button
-                    key={ic}
-                    type="button"
-                    onClick={() => setNewFolderIcon(ic)}
-                    className={`rounded-md p-1 ${
-                      newFolderIcon === ic ? 'bg-[#E8F0FE] dark:bg-[#282A2C]' : ''
-                    }`}
+                    onClick={() => setShowNewFolder(false)}
+                    className="rounded-lg px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)]"
                   >
-                    {renderFolderIcon(ic, FOLDER_COLORS[newFolderColor])}
+                    Cancel
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newFolderName.trim()) return;
+                      onCreateFolder(newFolderName, newFolderColor, newFolderIcon);
+                      setNewFolderName('');
+                      setShowNewFolder(false);
+                    }}
+                    className="rounded-lg bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                  >
+                    Create
+                  </button>
+                </div>
               </div>
-            </div>
-            <div className="flex justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setShowNewFolder(false)}
-                className="rounded-full px-2.5 py-1 text-[11px] text-[#5F6368] hover:bg-black/5 dark:text-[#9AA0A6]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!newFolderName.trim()) return;
-                  onCreateFolder(newFolderName, newFolderColor, newFolderIcon);
-                  setNewFolderName('');
-                  setShowNewFolder(false);
-                }}
-                className="rounded-full bg-[#0B57D0] px-3 py-1 text-[11px] font-medium text-white dark:bg-[#A8C7FA] dark:text-[#062E6F]"
-              >
-                Create
-              </button>
-            </div>
+            )}
+
+            {visibleFolders.map((folder) => {
+              const folderChats = filteredChats.filter((c) => c.folderId === folder.id);
+              const isDragTarget = dragOverTarget === folder.id;
+              const isExpanded = query.trim().length > 0 ? true : !folder.collapsed;
+              return (
+                <div
+                  key={folder.id}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverTarget(folder.id);
+                  }}
+                  onDragLeave={() => setDragOverTarget(null)}
+                  onDrop={(e) => handleDropOnFolder(e, folder.id)}
+                  className={`mb-1 rounded-lg transition-colors ${
+                    isDragTarget ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]' : ''
+                  }`}
+                >
+                  <div className="group flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] hover:bg-[var(--bg-surface-hover)]">
+                    <button
+                      type="button"
+                      onClick={() => onToggleFolderCollapsed(folder.id)}
+                      className="text-[var(--text-muted)]"
+                    >
+                      {!isExpanded ? (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    {renderFolderIcon(folder.icon, FOLDER_COLORS[folder.color])}
+
+                    {editingFolderId === folder.id ? (
+                      <input
+                        type="text"
+                        value={editFolderName}
+                        onChange={(e) => setEditFolderName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            onRenameFolder(folder.id, editFolderName);
+                            setEditingFolderId(null);
+                          }
+                          if (e.key === 'Escape') setEditingFolderId(null);
+                        }}
+                        onBlur={() => {
+                          if (editFolderName.trim()) onRenameFolder(folder.id, editFolderName);
+                          setEditingFolderId(null);
+                        }}
+                        autoFocus
+                        className="flex-1 bg-transparent text-xs font-medium text-[var(--text-primary)] outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onToggleFolderCollapsed(folder.id)}
+                        className="flex-1 truncate text-left text-[13px] font-medium text-[var(--text-primary)]"
+                      >
+                        {folder.name}
+                        <span className="ml-1.5 text-[11px] font-normal text-[var(--text-muted)]">
+                          {folderChats.length}
+                        </span>
+                      </button>
+                    )}
+
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onNewChat(folder.id);
+                          onCloseMobile();
+                        }}
+                        title="New chat in folder"
+                        className="rounded-md p-1 text-[var(--text-muted)] hover:bg-black/10 hover:text-[var(--text-primary)] dark:hover:bg-white/10"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingFolderId(folder.id);
+                          setEditFolderName(folder.name);
+                        }}
+                        title="Rename folder"
+                        className="rounded-md p-1 text-[var(--text-muted)] hover:bg-black/10 hover:text-[var(--text-primary)] dark:hover:bg-white/10"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteFolder(folder.id)}
+                        title="Delete folder"
+                        className="rounded-md p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-500"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="ml-3 space-y-0.5 border-l border-[var(--border-subtle)] pl-1.5">
+                      {folderChats.length === 0 ? (
+                        <p className="px-2.5 py-1 text-[11px] text-[var(--text-muted)]">
+                          Drop a chat here
+                        </p>
+                      ) : (
+                        folderChats.map(renderChatRow)
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 
-        {/* Custom Folders List */}
-        {visibleFolders.map((folder) => {
-          const folderChats = filteredChats.filter((c) => c.folderId === folder.id);
-          const isDragTarget = dragOverTarget === folder.id;
-          const isExpanded = query.trim().length > 0 ? true : !folder.collapsed;
-          return (
-            <div
-              key={folder.id}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOverTarget(folder.id);
-              }}
-              onDragLeave={() => setDragOverTarget(null)}
-              onDrop={(e) => handleDropOnFolder(e, folder.id)}
-              className={`mb-1.5 rounded-xl transition-colors ${
-                isDragTarget ? 'bg-[#E8F0FE] ring-1 ring-[#0B57D0] dark:bg-[#282A2C] dark:ring-[#A8C7FA]' : ''
-              }`}
+        {/* If no folders exist yet, show compact "+ Folder" trigger next to first section */}
+        {folders.length === 0 && !showNewFolder && (
+          <div className="mb-1 flex justify-end px-2">
+            <button
+              type="button"
+              onClick={() => setShowNewFolder(true)}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
             >
-              <div className="group flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-sm hover:bg-black/5 dark:hover:bg-white/5">
-                <button
-                  type="button"
-                  onClick={() => onToggleFolderCollapsed(folder.id)}
-                  className="text-[#5F6368] dark:text-[#9AA0A6]"
-                >
-                  {!isExpanded ? (
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
-                {renderFolderIcon(folder.icon, FOLDER_COLORS[folder.color])}
+              <FolderPlus className="h-3 w-3" />
+              <span>New folder</span>
+            </button>
+          </div>
+        )}
 
-                {editingFolderId === folder.id ? (
-                  <input
-                    type="text"
-                    value={editFolderName}
-                    onChange={(e) => setEditFolderName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        onRenameFolder(folder.id, editFolderName);
-                        setEditingFolderId(null);
-                      }
-                      if (e.key === 'Escape') setEditingFolderId(null);
-                    }}
-                    onBlur={() => {
-                      if (editFolderName.trim()) onRenameFolder(folder.id, editFolderName);
-                      setEditingFolderId(null);
-                    }}
-                    autoFocus
-                    className="flex-1 bg-transparent text-xs font-medium outline-none"
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => onToggleFolderCollapsed(folder.id)}
-                    className="flex-1 truncate text-left text-[13px] font-medium"
-                  >
-                    {folder.name}
-                    <span className="ml-1.5 text-[11px] font-normal text-[#5F6368] dark:text-[#9AA0A6]">
-                      {folderChats.length}
-                    </span>
-                  </button>
-                )}
-
-                <div className="flex shrink-0 items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover:opacity-100">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onNewChat(folder.id);
-                      onCloseMobile();
-                    }}
-                    title="New chat in folder"
-                    className="rounded-full p-1 hover:bg-black/10 dark:hover:bg-white/10"
-                  >
-                    <Plus className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingFolderId(folder.id);
-                      setEditFolderName(folder.name);
-                    }}
-                    title="Rename folder"
-                    className="rounded-full p-1 hover:bg-black/10 dark:hover:bg-white/10"
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteFolder(folder.id)}
-                    title="Delete folder"
-                    className="rounded-full p-1 hover:bg-rose-500/15 hover:text-rose-500"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
-
-              {isExpanded && (
-                <div className="ml-3 space-y-0.5 border-l border-[#E3E3E3] pl-1.5 dark:border-[#3C4043]">
-                  {folderChats.length === 0 ? (
-                    <p className="px-3 py-1 text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
-                      Drag a chat here
-                    </p>
-                  ) : (
-                    folderChats.map(renderChatRow)
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        {/* Recent (Uncategorized) */}
+        {/* Date-Grouped Uncategorized History */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -607,137 +682,184 @@ export function Sidebar({
           }}
           onDragLeave={() => setDragOverTarget(null)}
           onDrop={(e) => handleDropOnFolder(e, null)}
-          className={`mt-3 rounded-xl transition-colors ${
-            dragOverTarget === 'recent' ? 'bg-[#E8F0FE]/60 dark:bg-[#282A2C]/60' : ''
+          className={`space-y-4 rounded-xl transition-colors ${
+            dragOverTarget === 'recent' ? 'bg-[var(--accent-soft)]' : ''
           }`}
         >
-          <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
-            Recent
-          </div>
-          {uncategorizedChats.length === 0 ? (
-            <p className="px-3 py-4 text-center text-xs text-[#5F6368] dark:text-[#9AA0A6]">
-              {chats.length === 0 ? 'Your conversations appear here.' : 'No uncategorized chats.'}
+          {groupedChats.length === 0 ? (
+            <p className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+              {chats.length === 0 ? 'Your conversations appear here.' : 'No matching chats.'}
             </p>
           ) : (
-            <div className="space-y-0.5">{uncategorizedChats.map(renderChatRow)}</div>
+            groupedChats.map((group) => (
+              <div key={group.key}>
+                <div className="px-2.5 pb-1 text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+                  {group.label}
+                </div>
+                <div className="space-y-0.5">{group.chats.map(renderChatRow)}</div>
+              </div>
+            ))
           )}
         </div>
       </div>
 
-      {/* Bottom Footer: Google Drive Sync, Theme, User Settings, Admin */}
-      <div className="space-y-1 border-t border-[#E3E3E3] p-2.5 dark:border-[#3C4043]">
-        {/* Google Drive Sync Card */}
-        <div className="mb-1.5 rounded-2xl border border-[#E3E3E3] bg-white/70 p-2.5 text-xs dark:border-[#3C4043] dark:bg-[#131314]/70">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 truncate">
-              {syncStatus === 'error' ? (
-                <CloudOff className="h-4 w-4 shrink-0 text-rose-500" />
-              ) : (
-                <Cloud
-                  className={`h-4 w-4 shrink-0 ${
-                    syncStatus === 'synced' || lastSyncedAt
-                      ? 'text-emerald-500'
-                      : 'text-[#5F6368] dark:text-[#9AA0A6]'
-                  }`}
-                />
-              )}
-              <span className="truncate font-medium">
-                {syncStatus === 'syncing'
-                  ? 'Saving to Drive...'
-                  : sessionExpired
-                    ? 'Google Session Expired'
-                    : syncStatus === 'error'
-                      ? 'Drive Sync Error'
-                      : syncStatus === 'synced' || lastSyncedAt
-                        ? 'Synced to Drive'
-                        : 'Google Drive Backup'}
-              </span>
-            </div>
-            {sessionExpired && onReconnectGoogle ? (
-              <button
-                type="button"
-                onClick={onReconnectGoogle}
-                disabled={syncStatus === 'syncing'}
-                title="1-hour Google session expired — click to reconnect"
-                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/30 disabled:opacity-50 dark:text-amber-300"
-              >
-                <RefreshCw className={`h-3 w-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
-                <span>Reconnect</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onSyncDrive}
-                disabled={syncStatus === 'syncing'}
-                title={hasDriveClientId ? 'Sync to Jimmy_AI_Backups' : 'Configure Google Client ID in Settings'}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E8F0FE] px-2.5 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#D3E3FD] disabled:opacity-50 dark:bg-[#282A2C] dark:text-[#A8C7FA]"
-              >
-                <RefreshCw className={`h-3 w-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
-                <span>Sync</span>
-              </button>
-            )}
-          </div>
-          {syncError && (
-            <p className="mt-1 break-words text-[10px] leading-snug text-rose-500" title={syncError}>
-              {syncError}
-            </p>
-          )}
-          <div className="mt-1.5 flex items-center justify-between text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
-            <span>
-              {lastSyncedAt
-                ? `Last: ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                : 'Local IndexedDB'}
-            </span>
-            <button
-              type="button"
-              onClick={onRestoreDrive}
-              disabled={syncStatus === 'syncing'}
-              className="underline hover:text-[#1F1F1F] dark:hover:text-white"
-            >
-              Restore
-            </button>
-          </div>
-        </div>
-
-        <div className={`grid gap-1 ${isAdmin ? 'grid-cols-3' : 'grid-cols-2'}`}>
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            title={resolvedDark ? 'Switch to Day Mode' : 'Switch to Night Mode'}
-            className="flex items-center justify-center gap-1.5 rounded-full py-2 text-xs hover:bg-black/5 dark:hover:bg-white/5"
-          >
-            {resolvedDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            <span>{resolvedDark ? 'Day' : 'Night'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onOpenUserSettings();
-              onCloseMobile();
-            }}
-            title="My API Keys & Settings (BYOK)"
-            className="flex items-center justify-center gap-1.5 rounded-full py-2 text-xs hover:bg-black/5 dark:hover:bg-white/5"
-          >
-            <Settings className="h-4 w-4" />
-            <span>BYOK Keys</span>
-          </button>
-
-          {isAdmin && (
+      {/* Single Sleek Bottom Profile & Settings Row */}
+      <div ref={menuRef} className="relative border-t border-[var(--border-subtle)] p-2">
+        {menuOpen && (
+          <div className="absolute right-2 bottom-16 left-2 z-50 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-xs shadow-xl">
             <button
               type="button"
               onClick={() => {
-                onOpenAdminPanel();
+                onToggleTheme();
+                setMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {resolvedDark ? (
+                <Sun className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              )}
+              <span>{resolvedDark ? 'Switch to Day Mode' : 'Switch to Night Mode'}</span>
+            </button>
+
+            {profile.mode === 'google' && (
+              <>
+                {sessionExpired && onReconnectGoogle ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onReconnectGoogle();
+                      setMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-amber-600 hover:bg-amber-500/10 dark:text-amber-300"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Reconnect Google</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSyncDrive();
+                      setMenuOpen(false);
+                    }}
+                    disabled={syncStatus === 'syncing'}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                  >
+                    <Cloud className={`h-3.5 w-3.5 text-[var(--text-muted)] ${syncStatus === 'syncing' ? 'animate-pulse' : ''}`} />
+                    <span>Sync to Drive</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRestoreDrive();
+                    setMenuOpen(false);
+                  }}
+                  disabled={syncStatus === 'syncing'}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>Restore from Drive</span>
+                </button>
+              </>
+            )}
+
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+            <button
+              type="button"
+              onClick={() => {
+                onOpenSettingsTab('voice');
+                setMenuOpen(false);
                 onCloseMobile();
               }}
-              title="Admin Panel"
-              className="flex items-center justify-center gap-1.5 rounded-full py-2 text-xs hover:bg-black/5 dark:hover:bg-white/5"
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
             >
-              <ShieldCheck className="h-4 w-4 text-[#0B57D0] dark:text-[#A8C7FA]" />
-              <span>Admin</span>
+              <Volume2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>Voice &amp; Speech</span>
             </button>
-          )}
-        </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                onOpenSettingsTab('keys');
+                setMenuOpen(false);
+                onCloseMobile();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>API Keys (BYOK)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onOpenSettingsTab('profile');
+                setMenuOpen(false);
+                onCloseMobile();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>Settings</span>
+            </button>
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenAdminPanel();
+                  setMenuOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>Admin Panel</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setMenuOpen((o) => !o)}
+          className="flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+        >
+          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full">
+              {profile.mode === 'google' && avatarUrl && !imgError ? (
+                <img
+                  src={avatarUrl}
+                  referrerPolicy="no-referrer"
+                  onError={() => setImgError(true)}
+                  alt={profile.name}
+                  className="h-full w-full object-cover"
+                />
+              ) : profile.mode === 'google' ? (
+                <span className="text-xs font-semibold text-[var(--accent-text)]">
+                  {getUserInitial(profile.name, profile.email)}
+                </span>
+              ) : (
+                <User className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              )}
+            </span>
+            <span
+              aria-hidden="true"
+              className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-sidebar)] ${syncDotClass}`}
+            />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+              {profile.mode === 'google' ? profile.name : 'Guest'}
+            </div>
+            <div className="truncate text-[11px] text-[var(--text-muted)]">{syncSubline}</div>
+          </div>
+          <MoreHorizontal className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+        </button>
       </div>
     </div>
   );
@@ -746,13 +868,13 @@ export function Sidebar({
     <>
       <aside
         className={`hidden shrink-0 overflow-hidden transition-[width] duration-200 ease-out md:block ${
-          isOpen ? 'w-[285px]' : 'w-0'
+          isOpen ? 'w-[268px]' : 'w-0'
         }`}
       >
         {sidebarContent}
       </aside>
 
-      {/* Smooth mobile slide-over drawer (<768px) */}
+      {/* Mobile slide-over drawer (<768px) */}
       <div
         className={`fixed inset-0 z-40 flex transition-opacity duration-200 md:hidden ${
           isOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
@@ -760,7 +882,7 @@ export function Sidebar({
         aria-hidden={!isOpen}
       >
         <div
-          className="fixed inset-0 bg-black/50 backdrop-blur-xs"
+          className="fixed inset-0 bg-black/55"
           onClick={onCloseMobile}
           aria-hidden="true"
         />

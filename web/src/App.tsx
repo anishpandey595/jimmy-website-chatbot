@@ -2,16 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
-  Cloud,
   Cpu,
-  KeyRound,
-  Loader2,
   Menu,
-  Moon,
   PanelLeftOpen,
   Square,
-  SquarePen,
-  Sun,
   WifiOff,
 } from 'lucide-react';
 import { AccountMenu } from './components/AccountMenu';
@@ -27,7 +21,6 @@ import {
   type ProfileSettingsTab,
 } from './components/ProfileSettingsModal';
 import { Sidebar } from './components/Sidebar';
-import { UsageBar } from './components/UsageBar';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { useAppState } from './hooks/useAppState';
 import { useTheme } from './hooks/useTheme';
@@ -39,6 +32,10 @@ import {
   generateImageArtifact,
 } from './services/multimodal';
 import { stripThinkingForOutput } from './services/thinkingParser';
+import {
+  shouldAutoCollapseSidebarForDrawer,
+  shouldShowTelemetryWarning,
+} from './services/uiHelpers';
 import {
   blobToDataUrl,
   fetchCloudTtsWav,
@@ -273,6 +270,43 @@ export function App() {
     }
   }, [activeChat?.messages.length, streamingMsgId, scrollToBottom]);
 
+  const openArtifactWithLayout = useCallback((artifact: MessageArtifact) => {
+    setActiveArtifact(artifact);
+    if (
+      typeof window !== 'undefined' &&
+      shouldAutoCollapseSidebarForDrawer(window.innerWidth)
+    ) {
+      setSidebarDesktopOpen(false);
+    }
+  }, []);
+
+  const activeTelemetryWarning = useMemo(() => {
+    if (!activeModel) return null;
+    const isByok =
+      activeModel.source === 'byok' || byokSettings.useByokMode || !isApproved;
+    const snap = !isByok ? usageByProvider[activeModel.provider] : undefined;
+    const limitReqs = snap
+      ? snap.liveHeaders?.limitRequests || snap.caps.dailyRequests || 1000
+      : undefined;
+    const remainingReqs =
+      snap && typeof limitReqs === 'number'
+        ? typeof snap.liveHeaders?.remainingRequests === 'number'
+          ? Math.max(0, snap.liveHeaders.remainingRequests)
+          : Math.max(0, limitReqs - snap.providerTotal.day.requests)
+        : undefined;
+    const contextLimitTokens =
+      activeModel.provider === 'kaggle' &&
+      /(?:27b|30b|32b|qwen3\.8|qwen3-coder)/i.test(activeModel.id)
+        ? 32768
+        : 32768;
+    return shouldShowTelemetryWarning({
+      contextTokens,
+      contextLimitTokens,
+      remainingReqs,
+      limitReqs,
+    });
+  }, [activeModel, byokSettings.useByokMode, isApproved, usageByProvider, contextTokens]);
+
   const stopSpeaking = useCallback(() => {
     stopAllSpeech();
     setSpeakingMsgId(null);
@@ -367,7 +401,7 @@ export function App() {
               ...(pdfArtifact ? { artifacts: [...(m.artifacts || []), pdfArtifact] } : {}),
             }));
             if (pdfArtifact) {
-              setActiveArtifact(pdfArtifact);
+              openArtifactWithLayout(pdfArtifact);
             }
             if (meta?.rateLimits) {
               setUsageByProvider((prev) => ({
@@ -677,12 +711,14 @@ export function App() {
       : sidebarMobileOpen;
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-white text-[#1F1F1F] dark:bg-[#131314] dark:text-[#E3E3E3]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar
         chats={chats}
         folders={folders}
         activeChatId={activeChatId}
         isOpen={isSidebarOpen}
+        profile={userProfile}
+        authSyncStatus={authSyncStatus}
         onCloseMobile={() => setSidebarMobileOpen(false)}
         onCollapseDesktop={() => setSidebarDesktopOpen(false)}
         onSelectChat={(id) => {
@@ -701,35 +737,34 @@ export function App() {
         onRenameFolder={renameFolder}
         onToggleFolderCollapsed={toggleFolderCollapsed}
         onDeleteFolder={deleteFolder}
-        onOpenUserSettings={() => openProfileHub('keys')}
+        onOpenSettingsTab={(tab) => openProfileHub(tab)}
         onOpenAdminPanel={() => setAdminOpen(true)}
         isAdmin={isAdmin}
         resolvedDark={resolvedDark}
         onToggleTheme={toggleTheme}
         syncStatus={syncStatus}
-        syncError={syncError}
         sessionExpired={authSyncStatus === 'reauth_required'}
         lastSyncedAt={lastSyncedAt}
-        hasDriveClientId={Boolean(GOOGLE_CLIENT_ID)}
         onSyncDrive={() => void handleSyncToDrive()}
         onRestoreDrive={() => void handleRestoreFromDrive()}
         onReconnectGoogle={() => void handleReconnectGoogle()}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-x-hidden">
-        {/* Clean Non-Clashing Top Bar */}
+        {/* Strict 4-Element Obsidian Top Header */}
         <header
-          className="flex shrink-0 items-center justify-between gap-2 px-3 py-2.5 sm:px-5"
-          style={{ paddingTop: 'max(0.625rem, env(safe-area-inset-top))' }}
+          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-5"
+          style={{ paddingTop: 'env(safe-area-inset-top)' }}
         >
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          {/* Left: Toggle + Wordmark + ModelSelector */}
+          <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
               onClick={() => setSidebarMobileOpen(true)}
               aria-label="Open menu"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-full text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10 md:hidden"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:hidden"
             >
-              <Menu className="h-5 w-5" />
+              <Menu className="h-4 w-4" />
             </button>
 
             {!sidebarDesktopOpen && (
@@ -738,15 +773,17 @@ export function App() {
                 onClick={() => setSidebarDesktopOpen(true)}
                 aria-label="Expand sidebar"
                 title="Expand sidebar"
-                className="hidden h-10 w-10 items-center justify-center rounded-full text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10 md:inline-flex"
+                className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:inline-flex"
               >
-                <PanelLeftOpen className="h-5 w-5" />
+                <PanelLeftOpen className="h-4 w-4" />
               </button>
             )}
 
-            <div className="flex items-center gap-2 px-1">
-              <JimmyLogo size={22} />
-              <span className="hidden text-lg font-medium tracking-tight sm:inline">AskJimmy</span>
+            <div className="hidden items-center gap-1.5 pr-1 sm:flex">
+              <JimmyLogo size={18} />
+              <span className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+                AskJimmy
+              </span>
             </div>
 
             <ModelSelector
@@ -755,18 +792,28 @@ export function App() {
               onSelectModel={(modelId) =>
                 setByokSettings((prev) => ({ ...prev, selectedModelId: modelId }))
               }
+              usageSnapshot={activeModel ? usageByProvider[activeModel.provider] : undefined}
+              contextTokens={contextTokens}
+              lastTurnTokens={lastTurnTokens}
+              isByokMode={
+                !activeModel ||
+                activeModel.source === 'byok' ||
+                byokSettings.useByokMode ||
+                !isApproved
+              }
             />
           </div>
 
-          <div className="flex items-center gap-1.5">
+          {/* Right: Live GPU Badge (only when active) + ONE Profile Avatar */}
+          <div className="flex shrink-0 items-center gap-2">
             {isAdmin && kaggleStatus && kaggleStatus.state !== 'offline' && (
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1 text-[11px] font-medium dark:border-[#3C4043] dark:bg-[#1E1F20]">
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)]">
                 <Cpu
                   className={`h-3.5 w-3.5 ${
                     kaggleStatus.state === 'online'
                       ? 'text-emerald-500'
                       : kaggleStatus.state === 'starting'
-                        ? 'animate-pulse text-amber-500'
+                        ? 'animate-pulse text-amber-400'
                         : 'animate-pulse text-rose-500'
                   }`}
                 />
@@ -775,10 +822,10 @@ export function App() {
                     ? kaggleStatus.gpuTier === 'dual-t4' ||
                       kaggleStatus.acceleratorTier === 'dual-t4' ||
                       /(?:27b|30b|32b|qwen3\.8|qwen3-coder)/i.test(kaggleStatus.activeModel || '')
-                      ? 'GPU Online • Dual-T4'
-                      : 'GPU Online • 14B T4'
+                      ? 'Dual-T4 Online'
+                      : '14B Online'
                     : kaggleStatus.state === 'starting'
-                      ? kaggleStatus.stage || 'GPU Starting'
+                      ? kaggleStatus.stage || 'Starting GPU'
                       : 'Stopping'}
                 </span>
                 {kaggleStatus.state !== 'stopping' && (
@@ -794,9 +841,9 @@ export function App() {
                         .finally(() => setStoppingKaggle(false));
                     }}
                     title="1-click Stop Kaggle GPU"
-                    className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
                   >
-                    <Square className="h-2.5 w-2.5" />
+                    <Square className="h-2 w-2 fill-current" />
                     <span>Stop</span>
                   </button>
                 )}
@@ -804,81 +851,22 @@ export function App() {
             )}
 
             {!isOnline && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+              <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-600 dark:text-amber-300">
                 <WifiOff className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Offline</span>
               </span>
             )}
 
-            {/* Compact Mode Pill */}
-            <button
-              type="button"
-              onClick={() => openProfileHub('keys')}
-              title="API Keys & Mode"
-              className="hidden items-center gap-1 rounded-full border border-[#E3E3E3] px-2.5 py-1 text-[11px] font-medium hover:bg-black/5 dark:border-[#3C4043] dark:hover:bg-white/5 sm:inline-flex"
-            >
-              <KeyRound className="h-3 w-3 text-[#0B57D0] dark:text-[#A8C7FA]" />
-              <span>{byokSettings.useByokMode || !isApproved ? 'BYOK' : 'Hosted'}</span>
-            </button>
-
-            {/* Single Unified Auth/Sync Status Pill (NEVER contradictory) */}
-            {syncBadge.showReconnect ? (
+            {syncBadge.showReconnect && (
               <button
                 type="button"
                 onClick={() => void handleReconnectGoogle()}
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
               >
-                <AlertCircle className="h-3.5 w-3.5" />
-                <span>{syncBadge.label}</span>
+                <AlertCircle className="h-3 w-3" />
+                <span className="hidden sm:inline">Reconnect</span>
               </button>
-            ) : syncBadge.showSpinner ? (
-              <span className="hidden items-center gap-1.5 rounded-full border border-[#E3E3E3] px-2.5 py-1 text-[11px] text-[#0B57D0] dark:border-[#3C4043] dark:text-[#A8C7FA] sm:inline-flex">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>{syncBadge.label}</span>
-              </span>
-            ) : syncBadge.showDriveSynced ? (
-              <button
-                type="button"
-                onClick={() => openProfileHub('sync')}
-                title="Synced to Google Drive"
-                className="hidden items-center gap-1.5 rounded-full border border-[#E3E3E3] px-2.5 py-1 text-[11px] text-emerald-600 hover:bg-black/5 dark:border-[#3C4043] dark:text-emerald-400 dark:hover:bg-white/5 sm:inline-flex"
-              >
-                <Cloud className="h-3.5 w-3.5" />
-                <span>{syncBadge.label}</span>
-              </button>
-            ) : authSyncStatus === 'sync_error' ? (
-              <button
-                type="button"
-                onClick={() => openProfileHub('sync')}
-                className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400"
-              >
-                <AlertCircle className="h-3.5 w-3.5" />
-                <span>{syncBadge.label}</span>
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              onClick={toggleTheme}
-              title={resolvedDark ? 'Switch to Day Mode' : 'Switch to Night Mode'}
-              aria-label="Toggle Day/Night theme"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-full text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10"
-            >
-              {resolvedDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                stopSpeaking();
-                startNewChat(null);
-              }}
-              title="New chat"
-              aria-label="New chat"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-full text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10 md:hidden"
-            >
-              <SquarePen className="h-4 w-4" />
-            </button>
+            )}
 
             <AccountMenu
               profile={userProfile}
@@ -911,25 +899,31 @@ export function App() {
               />
             </div>
           ) : (
-            <div className="mx-auto w-full max-w-3xl space-y-6 px-4 pt-3 pb-8 sm:px-6">
-              {activeChat.messages.map((msg) => (
-                <ChatMessage
-                  key={msg.id}
-                  message={msg}
-                  isStreaming={streamingMsgId === msg.id}
-                  streamingStatus={streamingMsgId === msg.id ? streamingStatus : null}
-                  isSpeaking={speakingMsgId === msg.id}
-                  onRegenerate={
-                    msg.role === 'assistant' ? () => handleRegenerate(msg.id) : undefined
-                  }
-                  onEditUserMessage={
-                    msg.role === 'user' ? handleEditUserMessage : undefined
-                  }
-                  onToggleSpeak={msg.role === 'assistant' ? speakText : undefined}
-                  onOpenArtifact={(art) => setActiveArtifact(art)}
-                  onRegenerateImage={handleRegenerateImage}
-                />
-              ))}
+            <div className="mx-auto w-full max-w-3xl space-y-6 px-4 pt-5 pb-8 sm:px-6">
+              {activeChat.messages.map((msg, idx) => {
+                const isLastAssistant =
+                  msg.role === 'assistant' && idx === activeChat.messages.length - 1;
+                return (
+                  <ChatMessage
+                    key={msg.id}
+                    message={msg}
+                    isStreaming={streamingMsgId === msg.id}
+                    streamingStatus={streamingMsgId === msg.id ? streamingStatus : null}
+                    isSpeaking={speakingMsgId === msg.id}
+                    isLatestAssistant={isLastAssistant}
+                    activeArtifactId={activeArtifact?.id ?? null}
+                    onRegenerate={
+                      msg.role === 'assistant' ? () => handleRegenerate(msg.id) : undefined
+                    }
+                    onEditUserMessage={
+                      msg.role === 'user' ? handleEditUserMessage : undefined
+                    }
+                    onToggleSpeak={msg.role === 'assistant' ? speakText : undefined}
+                    onOpenArtifact={openArtifactWithLayout}
+                    onRegenerateImage={handleRegenerateImage}
+                  />
+                );
+              })}
             </div>
           )}
         </div>
@@ -944,25 +938,14 @@ export function App() {
                 scrollToBottom('smooth');
               }}
               aria-label="Scroll to bottom"
-              className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full border border-[#E3E3E3] bg-white shadow-md transition-transform hover:scale-105 dark:border-[#3C4043] dark:bg-[#1E1F20]"
+              className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-md transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
               <ArrowDown className="h-4 w-4" />
             </button>
           </div>
         )}
 
-        {/* Quota & Token Usage Pill */}
-        {activeModel && (
-          <UsageBar
-            snapshot={usageByProvider[activeModel.provider]}
-            providerLabel={activeModel.provider.toUpperCase()}
-            contextTokens={contextTokens}
-            lastTurnTokens={lastTurnTokens}
-            isByokMode={activeModel.source === 'byok' || byokSettings.useByokMode || !isApproved}
-          />
-        )}
-
-        {/* Composer */}
+        {/* Unified Floating Command Composer (no persistent telemetry HUD above) */}
         <Composer
           onSend={handleSend}
           onStop={handleStop}
@@ -970,6 +953,7 @@ export function App() {
           sendOnEnter={byokSettings.sendOnEnter}
           toolMode={composerToolMode}
           onChangeToolMode={setComposerToolMode}
+          telemetryWarning={activeTelemetryWarning}
         />
       </main>
 

@@ -23,6 +23,7 @@ import {
 import { fetchByokKaggleModels } from '../services/ai';
 import { getAuthSyncBadge } from '../services/authSyncState';
 import { getStorageStats, type StorageStats } from '../services/db';
+import { getUserInitial, resolveAvatarUrl } from '../services/uiHelpers';
 import {
   clampTtsSpeed,
   getVoiceById,
@@ -128,6 +129,7 @@ export function ProfileSettingsModal({
 
   const badge = getAuthSyncBadge(authSyncStatus);
   const isGoogle = profile.mode === 'google';
+  const avatarUrl = resolveAvatarUrl(profile.picture);
   const activeModeLabel = isAdmin
     ? 'Admin Hosted'
     : isApprovedUser && !settings.useByokMode
@@ -238,81 +240,82 @@ export function ProfileSettingsModal({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 backdrop-blur-xs sm:items-center sm:p-4">
-      <div className="flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-3xl border border-[#E3E3E3] bg-white shadow-2xl dark:border-[#3C4043] dark:bg-[#1E1F20] sm:max-w-2xl sm:rounded-3xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4">
+      <div className="flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xl sm:max-w-3xl sm:rounded-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E3E3E3] px-5 py-4 dark:border-[#3C4043]">
-          <h2 className="text-base font-semibold text-[#1F1F1F] dark:text-[#E3E3E3]">
-            Account &amp; Workspace Settings
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            Settings &amp; Account
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close settings"
-            className="rounded-full p-1.5 text-[#5F6368] hover:bg-black/5 dark:text-[#9AA0A6] dark:hover:bg-white/10"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* 4-Tab Bar */}
-        <div className="flex gap-1 overflow-x-auto border-b border-[#E3E3E3] bg-[#F8FAFD] px-4 py-2 dark:border-[#3C4043] dark:bg-[#131314]">
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  active
-                    ? 'bg-[#0B57D0] text-white dark:bg-[#A8C7FA] dark:text-[#062E6F]'
-                    : 'text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
+        {/* Clean Modular Sidebar (desktop) / Tab Strip (mobile) — ready for Update 2 tabs */}
+        <div className="flex flex-1 flex-col overflow-hidden sm:flex-row">
+          <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2 sm:w-48 sm:flex-col sm:border-r sm:border-b-0 sm:p-3">
+            {tabs.map((t) => {
+              const Icon = t.icon;
+              const active = tab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t.label}</span>
+                </button>
+              );
+            })}
+          </nav>
 
         {/* Tab Body */}
         <div className="jimmy-scroll flex-1 overflow-y-auto p-5 text-sm">
           {/* TAB 1: Profile & Account */}
           {tab === 'profile' && (
             <div className="space-y-5">
-              <div className="flex items-center gap-4 rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-4 dark:border-[#3C4043] dark:bg-[#131314]">
+              <div className="flex items-center gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
                 <div
-                  className={`flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#E8F0FE] text-xl font-semibold text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA] ${badge.ringClass}`}
+                  className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-lg font-semibold text-[var(--accent-text)]"
                 >
-                  {isGoogle && profile.picture && !imgError ? (
+                  {isGoogle && avatarUrl && !imgError ? (
                     <img
-                      src={profile.picture}
+                      src={avatarUrl}
                       referrerPolicy="no-referrer"
                       onError={() => setImgError(true)}
                       alt={profile.name}
                       className="h-full w-full object-cover"
                     />
                   ) : isGoogle ? (
-                    <span>{profile.name.charAt(0).toUpperCase()}</span>
+                    <span>{getUserInitial(profile.name, profile.email)}</span>
                   ) : (
-                    <User className="h-7 w-7" />
+                    <User className="h-6 w-6 text-[var(--text-muted)]" />
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-base font-semibold text-[#1F1F1F] dark:text-[#E3E3E3]">
+                  <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
                     {isGoogle ? profile.name : 'Guest Mode'}
                   </div>
-                  <div className="truncate text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+                  <div className="truncate text-xs text-[var(--text-muted)]">
                     {isGoogle ? profile.email || 'Google Account' : 'Local browser storage only'}
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <span className="rounded-full bg-[#E8F0FE] px-2.5 py-0.5 text-[11px] font-medium text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]">
+                    <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
                       {activeModeLabel}
                     </span>
-                    <span className="rounded-full border border-[#E3E3E3] px-2.5 py-0.5 text-[11px] font-medium text-[#444746] dark:border-[#3C4043] dark:text-[#C4C7C5]">
+                    <span className="rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                       {badge.label}
                     </span>
                   </div>
@@ -336,10 +339,10 @@ export function ProfileSettingsModal({
                       key={mode.id}
                       type="button"
                       onClick={() => onChangeTheme(mode.id)}
-                      className={`rounded-xl border px-3 py-2 text-xs font-medium transition-colors ${
+                      className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
                         theme === mode.id
-                          ? 'border-[#0B57D0] bg-[#E8F0FE] text-[#0B57D0] dark:border-[#A8C7FA] dark:bg-[#282A2C] dark:text-[#A8C7FA]'
-                          : 'border-[#E3E3E3] text-[#444746] hover:bg-black/5 dark:border-[#3C4043] dark:text-[#C4C7C5]'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       {mode.label}
@@ -364,7 +367,7 @@ export function ProfileSettingsModal({
                 <button
                   type="button"
                   onClick={onSignInGoogle}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#0842A0] dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
                 >
                   <Cloud className="h-4 w-4" />
                   <span>Sign in with Google</span>
@@ -467,7 +470,7 @@ export function ProfileSettingsModal({
                       speed: clampTtsSpeed(Number(e.target.value)),
                     })
                   }
-                  className="w-full accent-[#0B57D0] dark:accent-[#A8C7FA]"
+                  className="w-full accent-indigo-500"
                 />
               </div>
 
@@ -484,7 +487,7 @@ export function ProfileSettingsModal({
                   onChange={(e) =>
                     onUpdateTtsSettings({ ...ttsSettings, autoRead: e.target.checked })
                   }
-                  className="h-4 w-4 accent-[#0B57D0] dark:accent-[#A8C7FA]"
+                  className="h-4 w-4 accent-indigo-500"
                 />
               </label>
             </div>
@@ -509,7 +512,7 @@ export function ProfileSettingsModal({
                       setDraft(next);
                       onUpdateSettings(next);
                     }}
-                    className="h-4 w-4 accent-[#0B57D0] dark:accent-[#A8C7FA]"
+                    className="h-4 w-4 accent-indigo-500"
                   />
                 </label>
               )}
@@ -624,7 +627,7 @@ export function ProfileSettingsModal({
                 <button
                   type="button"
                   onClick={handleSaveKeys}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white hover:bg-[#0842A0] dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-5 py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
                 >
                   <Save className="h-3.5 w-3.5" />
                   <span>Save &amp; Apply Keys</span>
@@ -658,7 +661,7 @@ export function ProfileSettingsModal({
                     type="button"
                     onClick={onSyncDrive}
                     disabled={!isGoogle || authSyncStatus === 'authenticated_syncing'}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[#0B57D0] py-2 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
                   >
                     <Cloud className="h-3.5 w-3.5" />
                     <span>Sync Now</span>
@@ -770,6 +773,7 @@ export function ProfileSettingsModal({
               </div>
             </div>
           )}
+        </div>
         </div>
       </div>
 

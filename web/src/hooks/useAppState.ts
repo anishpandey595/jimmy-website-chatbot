@@ -264,12 +264,18 @@ export function useAppState() {
     try {
       const me = await fetchWorkerMe(tok);
       setWorkerUser(me);
-      setUserProfile({
+      setUserProfile((prev) => ({
         mode: 'google',
-        name: me.name,
-        email: me.email,
-        picture: me.picture,
-      });
+        name:
+          prev.mode === 'google' &&
+          prev.name &&
+          prev.name !== prev.email?.split('@')[0] &&
+          me.name === me.email?.split('@')[0]
+            ? prev.name
+            : me.name || prev.name,
+        email: me.email || prev.email,
+        picture: me.picture || (prev.mode === 'google' ? prev.picture : undefined),
+      }));
       return me;
     } catch {
       setWorkerUser(null);

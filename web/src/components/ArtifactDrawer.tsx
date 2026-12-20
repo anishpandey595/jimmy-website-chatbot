@@ -63,21 +63,21 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
   };
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-[#E3E3E3] bg-white shadow-2xl dark:border-[#3C4043] dark:bg-[#1E1F20] sm:static sm:w-[400px] lg:w-[440px]">
-      <div className="flex items-center justify-between border-b border-[#E3E3E3] px-4 py-3 dark:border-[#3C4043]">
-        <div className="flex min-w-0 items-center gap-2">
+    <aside className="fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shadow-2xl sm:static sm:w-[400px] sm:shadow-none lg:w-[460px]">
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
           {artifact.type === 'image' ? (
-            <ImageIcon className="h-4 w-4 shrink-0 text-blue-500 dark:text-[#A8C7FA]" />
+            <ImageIcon className="h-4 w-4 shrink-0 text-[var(--accent-text)]" />
           ) : artifact.type === 'pdf' ? (
-            <FileText className="h-4 w-4 shrink-0 text-rose-500 dark:text-rose-400" />
+            <FileText className="h-4 w-4 shrink-0 text-rose-500" />
           ) : (
-            <FileAudio className="h-4 w-4 shrink-0 text-emerald-500 dark:text-emerald-400" />
+            <FileAudio className="h-4 w-4 shrink-0 text-emerald-500" />
           )}
           <div className="min-w-0">
-            <h3 className="truncate text-sm font-semibold text-[#1F1F1F] dark:text-[#E3E3E3]">
+            <h3 className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
               {artifact.title}
             </h3>
-            <p className="text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
+            <p className="text-[11px] text-[var(--text-muted)]">
               {artifact.type === 'image'
                 ? `${artifact.width || 768}×${artifact.height || 768} • ${artifact.provider || 'AI Image'}`
                 : artifact.type === 'pdf'
@@ -90,7 +90,7 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
           type="button"
           onClick={onClose}
           aria-label="Close preview drawer"
-          className="rounded-full p-1.5 text-[#5F6368] hover:bg-black/5 dark:text-[#9AA0A6] dark:hover:bg-white/10"
+          className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
         >
           <X className="h-4 w-4" />
         </button>
@@ -103,16 +103,16 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
               <img
                 src={resolvedUrl}
                 alt={artifact.title}
-                className="w-full rounded-2xl border border-[#E3E3E3] object-contain dark:border-[#3C4043]"
+                className="w-full rounded-xl border border-[var(--border-subtle)] object-contain"
               />
             ) : (
-              <div className="flex h-64 items-center justify-center rounded-2xl bg-[#F0F4F9] text-xs text-[#5F6368] dark:bg-[#131314] dark:text-[#9AA0A6]">
+              <div className="flex h-64 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]">
                 Image stored locally on original device
               </div>
             )}
             {artifact.prompt && (
-              <div className="rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] p-3 text-xs text-[#444746] dark:border-[#3C4043] dark:bg-[#131314] dark:text-[#C4C7C5]">
-                <div className="mb-1 text-[10px] font-semibold uppercase text-[#5F6368] dark:text-[#9AA0A6]">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-secondary)]">
+                <div className="mb-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
                   Prompt
                 </div>
                 {artifact.prompt}
@@ -122,11 +122,11 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
         )}
 
         {artifact.type === 'pdf' && (
-          <div className="rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-4 shadow-xs dark:border-[#3C4043] dark:bg-[#131314]">
-            <div className="mb-3 border-b border-[#E3E3E3] pb-2 text-xs font-semibold text-[#0B57D0] dark:border-[#3C4043] dark:text-[#A8C7FA]">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+            <div className="mb-3 border-b border-[var(--border-subtle)] pb-2 text-xs font-semibold text-[var(--accent-text)]">
               AskJimmy • Styled A4 Preview
             </div>
-            <div className="jimmy-prose text-xs text-[#1F1F1F] dark:text-[#E3E3E3]">
+            <div className="jimmy-prose text-xs">
               <ReactMarkdown remarkPlugins={[remarkGfm]}>
                 {artifact.markdownSource || ''}
               </ReactMarkdown>
@@ -136,20 +136,20 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
 
         {artifact.type === 'audio' && (
           <div className="space-y-4">
-            <div className="rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-4 dark:border-[#3C4043] dark:bg-[#131314]">
-              <div className="mb-2 text-xs font-medium text-[#1F1F1F] dark:text-[#E3E3E3]">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="mb-2 text-xs font-medium text-[var(--text-primary)]">
                 {artifact.voiceLabel || 'AskJimmy Neural Voice'}
               </div>
               {resolvedUrl ? (
                 <audio controls src={resolvedUrl} className="w-full" />
               ) : (
-                <p className="text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+                <p className="text-xs text-[var(--text-muted)]">
                   Audio blob stored locally on original device.
                 </p>
               )}
             </div>
             {artifact.prompt && (
-              <div className="rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] p-3 text-xs text-[#444746] dark:border-[#3C4043] dark:bg-[#131314] dark:text-[#C4C7C5]">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-secondary)]">
                 {artifact.prompt}
               </div>
             )}
@@ -157,12 +157,12 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
         )}
       </div>
 
-      <div className="flex items-center gap-2 border-t border-[#E3E3E3] p-3 dark:border-[#3C4043]">
+      <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] p-3">
         {artifact.type === 'image' && onRegenerateImage && (
           <button
             type="button"
             onClick={() => onRegenerateImage(artifact)}
-            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[#E3E3E3] px-4 py-2 text-xs font-medium hover:bg-black/5 dark:border-[#3C4043] dark:hover:bg-white/5"
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>Regenerate</span>
@@ -172,7 +172,7 @@ export function ArtifactDrawer({ artifact, onClose, onRegenerateImage }: Artifac
           type="button"
           onClick={() => void handleDownload()}
           disabled={exportingPdf || (artifact.type !== 'pdf' && !resolvedUrl)}
-          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[#0B57D0] px-4 py-2 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F] dark:hover:bg-[#8AB4F8]"
+          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
         >
           <Download className="h-3.5 w-3.5" />
           <span>

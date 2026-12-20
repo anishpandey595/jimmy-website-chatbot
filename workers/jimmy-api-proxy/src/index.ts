@@ -564,7 +564,7 @@ async function verifyGoogleToken(request: Request, env: Env): Promise<VerifiedUs
 
   const cacheKey = `tok:${await sha256Hex(token)}`;
   const cached = await env.JIMMY_KV.get<VerifiedUser>(cacheKey, 'json');
-  if (cached && cached.exp > Math.floor(Date.now() / 1000)) {
+  if (cached && cached.exp > Math.floor(Date.now() / 1000) && 'picture' in cached) {
     return cached;
   }
 
@@ -605,8 +605,29 @@ async function verifyGoogleToken(request: Request, env: Env): Promise<VerifiedUs
     email = profile.email.toLowerCase().trim();
     name = profile.name || email;
     picture = profile.picture;
-  } else if (info.email_verified === 'false' || info.email_verified === false) {
-    return null;
+  } else {
+    if (info.email_verified === 'false' || info.email_verified === false) {
+      return null;
+    }
+    // Enrich with display name and Google avatar URL (tokeninfo omits `picture` & full `name`)
+    try {
+      const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (userRes.ok) {
+        const profile = (await userRes.json()) as {
+          email_verified?: boolean;
+          name?: string;
+          picture?: string;
+        };
+        if (profile.email_verified !== false) {
+          if (profile.name) name = profile.name;
+          picture = profile.picture || '';
+        }
+      }
+    } catch {
+      // Non-fatal fallback to tokeninfo email
+    }
   }
 
   const exp = Number(info.exp || 0) || Math.floor(Date.now() / 1000) + 180;
@@ -1309,7 +1330,7 @@ export default {
         {
           email: user.email,
           name: user.name,
-          picture: user.picture,
+          picture: user.picture || undefined,
           role: admin ? 'admin' : 'user',
           approved: access.approved,
           dailyLimit: access.dailyLimit,
