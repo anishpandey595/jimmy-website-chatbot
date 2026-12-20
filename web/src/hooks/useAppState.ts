@@ -286,7 +286,8 @@ export function useAppState() {
       }));
       return me;
     } catch {
-      setWorkerUser(null);
+      // Preserve previously hydrated workerUser (and admin role) on transient network blips;
+      // only explicit sign-out or missing token clears workerUser.
       return null;
     }
   }, []);

@@ -2,11 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
-  Cpu,
   Menu,
   PanelLeftOpen,
+  ShieldCheck,
   Square,
-  WifiOff,
 } from 'lucide-react';
 import { AccountMenu } from './components/AccountMenu';
 import { AdminPanelModal } from './components/AdminPanelModal';
@@ -33,6 +32,8 @@ import {
 } from './services/multimodal';
 import { stripThinkingForOutput } from './services/thinkingParser';
 import {
+  resolveAdminVisibility,
+  resolveHeaderConnectionBadge,
   shouldAutoCollapseSidebarForDrawer,
   shouldShowTelemetryWarning,
 } from './services/uiHelpers';
@@ -107,14 +108,7 @@ export function App() {
 
   const { theme, setTheme, resolvedDark, toggleTheme } = useTheme();
 
-  const isSuperAdmin = Boolean(
-    workerUser?.isSuperAdmin || workerUser?.role === 'super_admin'
-  );
-  const isAdmin = Boolean(
-    workerUser?.isAdmin ||
-      workerUser?.role === 'super_admin' ||
-      workerUser?.role === 'admin'
-  );
+  const { isAdmin, isSuperAdmin } = resolveAdminVisibility(workerUser);
   const isApproved = Boolean(workerUser?.approved);
 
   const [sidebarDesktopOpen, setSidebarDesktopOpen] = useState(true);
@@ -720,6 +714,33 @@ export function App() {
       ? sidebarDesktopOpen
       : sidebarMobileOpen;
 
+  const connectionBadge = resolveHeaderConnectionBadge({
+    isOnline,
+    isAdmin,
+    adminKaggleState: kaggleStatus?.state ?? null,
+    adminKaggleGpuTier: kaggleStatus?.gpuTier || kaggleStatus?.acceleratorTier || null,
+    adminKaggleActiveModel: kaggleStatus?.activeModel || null,
+    adminKaggleStage: kaggleStatus?.stage || null,
+    userKaggleConnected: Boolean(userKaggleStatus?.connected),
+    activeModelSource: activeModel?.source,
+    activeModelProvider: activeModel?.provider,
+    isByokMode:
+      byokSettings.useByokMode ||
+      activeModel?.source === 'byok' ||
+      (userProfile.mode === 'google' && !isApproved),
+    isHostedConnected: Boolean(userProfile.mode === 'google' && googleToken && isApproved),
+  });
+
+  const handleConnectionBadgeClick = () => {
+    if (connectionBadge.action === 'admin_gpu') {
+      setAdminOpen(true);
+    } else if (connectionBadge.action === 'user_kaggle') {
+      openProfileHub('kaggle');
+    } else if (connectionBadge.action === 'keys') {
+      openProfileHub('keys');
+    }
+  };
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar
@@ -814,64 +835,64 @@ export function App() {
             />
           </div>
 
-          {/* Right: Live GPU Badge (only when active) + ONE Profile Avatar */}
-          <div className="flex shrink-0 items-center gap-2">
-            {isAdmin && kaggleStatus && kaggleStatus.state !== 'offline' && (
-              <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)]">
-                <Cpu
-                  className={`h-3.5 w-3.5 ${
-                    kaggleStatus.state === 'online'
-                      ? 'text-emerald-500'
-                      : kaggleStatus.state === 'starting'
-                        ? 'animate-pulse text-amber-400'
-                        : 'animate-pulse text-rose-500'
-                  }`}
+          {/* Right: Sleek Connection Status Pill + 1-Click Admin Button (admins only) + Profile Avatar */}
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <div className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)]">
+              <button
+                type="button"
+                onClick={handleConnectionBadgeClick}
+                title={connectionBadge.title}
+                disabled={connectionBadge.action === 'none'}
+                className={`inline-flex items-center gap-1.5 ${
+                  connectionBadge.action === 'none' ? 'cursor-default' : 'cursor-pointer hover:opacity-80'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${connectionBadge.dotClass}`}
                 />
-                <span className="hidden sm:inline">
-                  {kaggleStatus.state === 'online'
-                    ? kaggleStatus.gpuTier === 'dual-t4' ||
-                      kaggleStatus.acceleratorTier === 'dual-t4' ||
-                      /(?:27b|30b|32b|qwen3\.8|qwen3-coder)/i.test(kaggleStatus.activeModel || '')
-                      ? 'Dual-T4 Online'
-                      : '14B Online'
-                    : kaggleStatus.state === 'starting'
-                      ? kaggleStatus.stage || 'Starting GPU'
-                      : 'Stopping'}
-                </span>
-                {kaggleStatus.state !== 'stopping' && (
-                  <button
-                    type="button"
-                    disabled={stoppingKaggle}
-                    onClick={() => {
-                      if (!googleToken) return;
-                      setStoppingKaggle(true);
-                      stopKaggleGpu(googleToken)
-                        .then((st) => setKaggleStatus(st))
-                        .catch(() => {})
-                        .finally(() => setStoppingKaggle(false));
-                    }}
-                    title="1-click Stop Kaggle GPU"
-                    className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                  >
-                    <Square className="h-2 w-2 fill-current" />
-                    <span>Stop</span>
-                  </button>
-                )}
-              </div>
-            )}
+                <span className="hidden sm:inline">{connectionBadge.label}</span>
+                <span className="sm:hidden">{connectionBadge.shortLabel}</span>
+              </button>
+              {connectionBadge.showStopButton && (
+                <button
+                  type="button"
+                  disabled={stoppingKaggle}
+                  onClick={() => {
+                    if (!googleToken) return;
+                    setStoppingKaggle(true);
+                    stopKaggleGpu(googleToken)
+                      .then((st) => setKaggleStatus(st))
+                      .catch(() => {})
+                      .finally(() => setStoppingKaggle(false));
+                  }}
+                  title="1-click Stop Kaggle GPU"
+                  className="ml-0.5 inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  <Square className="h-2 w-2 fill-current" />
+                  <span>Stop</span>
+                </button>
+              )}
+            </div>
 
-            {!isOnline && (
-              <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-600 dark:text-amber-300">
-                <WifiOff className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Offline</span>
-              </span>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setAdminOpen(true)}
+                title={isSuperAdmin ? 'Open Admin Panel (Super Admin)' : 'Open Admin Panel'}
+                aria-label="Open Admin Panel"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--accent-soft)] px-2.5 text-[11px] font-medium text-[var(--accent-text)] transition-colors hover:border-[var(--accent)]/50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Admin</span>
+              </button>
             )}
 
             {syncBadge.showReconnect && (
               <button
                 type="button"
                 onClick={() => void handleReconnectGoogle()}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
               >
                 <AlertCircle className="h-3 w-3" />
                 <span className="hidden sm:inline">Reconnect</span>

@@ -30,7 +30,11 @@ import {
 } from 'lucide-react';
 import type { SyncStatus } from '../hooks/useAppState';
 import { groupChatsByDate } from '../services/chatGrouping';
-import { getUserInitial, resolveAvatarUrl } from '../services/uiHelpers';
+import {
+  getUserInitial,
+  isTargetInsideAnyContainer,
+  resolveAvatarUrl,
+} from '../services/uiHelpers';
 import type {
   AuthSyncStatus,
   ChatSession,
@@ -155,7 +159,10 @@ export function Sidebar({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgError, setImgError] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  // Separate refs for desktop and mobile instances so the hidden mobile mount
+  // NEVER overwrites the desktop ref and breaks popover button clicks!
+  const desktopMenuRef = useRef<HTMLDivElement>(null);
+  const mobileMenuRef = useRef<HTMLDivElement>(null);
 
   const avatarUrl = resolveAvatarUrl(profile.picture);
 
@@ -165,12 +172,26 @@ export function Sidebar({
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (
+        !isTargetInsideAnyContainer(e.target, [
+          desktopMenuRef.current,
+          mobileMenuRef.current,
+        ])
+      ) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
         setMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onOutside);
-    return () => document.removeEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const filteredChats = useMemo(() => {
@@ -392,7 +413,7 @@ export function Sidebar({
     );
   };
 
-  const sidebarContent = (
+  const renderSidebarContent = (instanceMenuRef: typeof desktopMenuRef) => (
     <div
       className="flex h-full w-[268px] flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--text-primary)]"
       style={{
@@ -704,9 +725,12 @@ export function Sidebar({
       </div>
 
       {/* Single Sleek Bottom Profile & Settings Row */}
-      <div ref={menuRef} className="relative border-t border-[var(--border-subtle)] p-2">
+      <div ref={instanceMenuRef} className="relative border-t border-[var(--border-subtle)] p-2">
         {menuOpen && (
-          <div className="absolute right-2 bottom-16 left-2 z-50 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-xs shadow-xl">
+          <div
+            role="menu"
+            className="absolute right-2 bottom-16 left-2 z-[60] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-xs shadow-xl"
+          >
             <button
               type="button"
               onClick={() => {
@@ -880,11 +904,11 @@ export function Sidebar({
   return (
     <>
       <aside
-        className={`hidden shrink-0 overflow-hidden transition-[width] duration-200 ease-out md:block ${
-          isOpen ? 'w-[268px]' : 'w-0'
+        className={`hidden shrink-0 transition-[width] duration-200 ease-out md:block ${
+          isOpen ? 'w-[268px] overflow-visible' : 'w-0 overflow-hidden'
         }`}
       >
-        {sidebarContent}
+        {renderSidebarContent(desktopMenuRef)}
       </aside>
 
       {/* Mobile slide-over drawer (<768px) */}
@@ -904,7 +928,7 @@ export function Sidebar({
             isOpen ? 'translate-x-0' : '-translate-x-full'
           }`}
         >
-          {sidebarContent}
+          {renderSidebarContent(mobileMenuRef)}
         </div>
       </div>
     </>
