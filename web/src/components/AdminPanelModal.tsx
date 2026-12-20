@@ -19,6 +19,7 @@ import {
   connectManualKaggleTunnel,
   discoverAdminKaggleModels,
   fetchAdminConfig,
+  fetchKaggleAutoConnectCell,
   fetchKaggleStatus,
   saveAdminConfig,
   startKaggleGpu,
@@ -26,80 +27,44 @@ import {
   testAdminProvider,
 } from '../services/workerApi';
 import {
-  WORKER_URL,
   type ApprovedUserRule,
-  type KaggleAcceleratorTier,
   type KaggleGpuStatusResponse,
+  type KaggleTierId,
   type ModelDefinition,
   type ProviderId,
   type WorkerAdminConfigResponse,
 } from '../types';
 
-const KAGGLE_PRESET_MODELS: Record<
-  KaggleAcceleratorTier,
-  Array<{ id: string; label: string }>
-> = {
-  'single-t4': [
-    {
-      id: 'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M',
-      label: 'Qwen2.5-14B Abliterated v2 (General Uncensored)',
-    },
-    {
-      id: 'hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M',
-      label: 'Qwen2.5-Coder-14B Abliterated (Coding Uncensored)',
-    },
-    {
-      id: 'hf.co/mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF:Q4_K_M',
-      label: 'DeepSeek-R1-Distill-14B Abliterated (Reasoning)',
-    },
-    { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
-  ],
-  'dual-t4': [
-    {
-      id: 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M',
-      label: 'QwQ-32B Abliterated (General Uncensored)',
-    },
-    {
-      id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
-      label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
-    },
-    {
-      id: 'hf.co/bartowski/DeepSeek-R1-Distill-Qwen-32B-abliterated-GGUF:Q4_K_M',
-      label: 'DeepSeek-R1-Distill-32B Abliterated (Reasoning)',
-    },
-    { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
-  ],
-};
+const DEFAULT_FAST_14B_SLUG = 'jimmy-uncensored-gpu';
+const DEFAULT_DUAL_32B_SLUG = 'jimmy-uncensored-32b';
 
-function buildManualNotebookSnippet(modelId: string): string {
-  const base = WORKER_URL || 'https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev';
-  return `# Paste into any Kaggle Notebook cell (enable GPU + Internet, add Kaggle Secret: JIMMY_WEBHOOK_SECRET)
-import json, os, re, subprocess, sys, threading, time, urllib.request
-from kaggle_secrets import UserSecretsClient
+const FAST_14B_PRESETS: Array<{ id: string; label: string }> = [
+  {
+    id: 'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M',
+    label: 'Qwen2.5-14B Abliterated v2 (General Uncensored)',
+  },
+  {
+    id: 'hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M',
+    label: 'Qwen2.5-Coder-14B Abliterated (Coding Uncensored)',
+  },
+  {
+    id: 'hf.co/mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF:Q4_K_M',
+    label: 'DeepSeek-R1-Distill-14B Abliterated (Reasoning)',
+  },
+  { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
+];
 
-MODEL_ID = ${JSON.stringify(modelId)}
-WEBHOOK_BASE = ${JSON.stringify(base)}
-SECRET = UserSecretsClient().get_secret("JIMMY_WEBHOOK_SECRET").strip()
-
-def post(path, data):
-    req = urllib.request.Request(f"{WEBHOOK_BASE}{path}", json.dumps(data).encode(), {"Content-Type": "application/json", "X-Kaggle-Secret": SECRET})
-    with urllib.request.urlopen(req, timeout=20) as r: return json.loads(r.read() or "{}")
-
-subprocess.run(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq zstd && curl -fsSL https://ollama.com/install.sh | sh && wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -O /tmp/cf.deb && dpkg -i /tmp/cf.deb"], check=True)
-env = {**os.environ, "OLLAMA_HOST": "0.0.0.0:11434", "OLLAMA_ORIGINS": "*", "OLLAMA_MODELS": "/tmp/ollama_models", "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0", "OLLAMA_CONTEXT_LENGTH": "16384"}
-ol = subprocess.Popen(["ollama", "serve"], env=env)
-time.sleep(5)
-subprocess.run(["ollama", "pull", MODEL_ID], check=True)
-cf = subprocess.Popen(["cloudflared", "tunnel", "--url", "http://127.0.0.1:11434", "--protocol", "http2", "--no-autoupdate"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-url = next(m.group(0) for line in cf.stdout if (m := re.search(r"https://(?!api\\.)[a-z0-9-]+-[a-z0-9-]+\\.trycloudflare\\.com", line)))
-post("/api/internal/kaggle-register", {"tunnelUrl": f"{url}/v1", "modelId": MODEL_ID, "idleTimeoutMinutes": 15})
-print("Jimmy Online:", url)
-while True:
-    time.sleep(30)
-    hb = post("/api/internal/kaggle-heartbeat", {"modelId": MODEL_ID})
-    if hb.get("stop") or hb.get("idleSeconds", 0) >= hb.get("idleTimeoutSeconds", 900):
-        cf.terminate(); ol.terminate(); post("/api/internal/kaggle-unregister", {"reason": "auto-stop"}); sys.exit(0)`;
-}
+const DUAL_32B_PRESETS: Array<{ id: string; label: string }> = [
+  {
+    id: 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M',
+    label: 'QwQ-32B Abliterated (Reasoning / General Uncensored)',
+  },
+  {
+    id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
+    label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
+  },
+  { id: '__custom__', label: 'Custom 32B Hugging Face GGUF / Ollama Model ID...' },
+];
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -151,15 +116,20 @@ export function AdminPanelModal({
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserQuota, setNewUserQuota] = useState(100);
 
-  // Kaggle GPU automation state
+  // Kaggle dual-notebook GPU automation state
   const [kaggleStatus, setKaggleStatus] = useState<KaggleGpuStatusResponse | null>(null);
-  const [kaggleTier, setKaggleTier] = useState<KaggleAcceleratorTier>('single-t4');
-  const [kagglePreset, setKagglePreset] = useState(KAGGLE_PRESET_MODELS['single-t4'][0].id);
-  const [kaggleCustomModel, setKaggleCustomModel] = useState('');
+  const [fast14bSlug, setFast14bSlug] = useState(DEFAULT_FAST_14B_SLUG);
+  const [dual32bSlug, setDual32bSlug] = useState(DEFAULT_DUAL_32B_SLUG);
+  const [fast14bPreset, setFast14bPreset] = useState(FAST_14B_PRESETS[0].id);
+  const [fast14bCustomModel, setFast14bCustomModel] = useState('');
+  const [dual32bPreset, setDual32bPreset] = useState(DUAL_32B_PRESETS[0].id);
+  const [dual32bCustomModel, setDual32bCustomModel] = useState('');
   const [kaggleIdleMinutes, setKaggleIdleMinutes] = useState(15);
   const [kaggleBusy, setKaggleBusy] = useState(false);
+  const [cellBusy, setCellBusy] = useState(false);
   const [manualTunnelUrl, setManualTunnelUrl] = useState('');
-  const [showNotebookCell, setShowNotebookCell] = useState(false);
+  const [generatedCellPreview, setGeneratedCellPreview] = useState('');
+  const [showCellPreview, setShowCellPreview] = useState(false);
   const [copiedCell, setCopiedCell] = useState(false);
   const prevStateRef = useRef<string | null>(null);
 
@@ -168,7 +138,31 @@ export function AdminPanelModal({
     setLoading(true);
     setError('');
     fetchAdminConfig(googleToken)
-      .then((data) => setConfig(data))
+      .then((data) => {
+        setConfig(data);
+        const kc = data.kaggleConfig;
+        if (kc) {
+          setFast14bSlug(kc.fast14bSlug || DEFAULT_FAST_14B_SLUG);
+          setDual32bSlug(kc.dual32bSlug || DEFAULT_DUAL_32B_SLUG);
+          setKaggleIdleMinutes(kc.idleTimeoutMinutes || 15);
+          if (kc.fast14bModelId) {
+            if (FAST_14B_PRESETS.some((p) => p.id === kc.fast14bModelId)) {
+              setFast14bPreset(kc.fast14bModelId);
+            } else {
+              setFast14bPreset('__custom__');
+              setFast14bCustomModel(kc.fast14bModelId);
+            }
+          }
+          if (kc.dual32bModelId) {
+            if (DUAL_32B_PRESETS.some((p) => p.id === kc.dual32bModelId)) {
+              setDual32bPreset(kc.dual32bModelId);
+            } else {
+              setDual32bPreset('__custom__');
+              setDual32bCustomModel(kc.dual32bModelId);
+            }
+          }
+        }
+      })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load admin config'))
       .finally(() => setLoading(false));
   }, [isOpen, isAdmin, googleToken]);
@@ -202,6 +196,13 @@ export function AdminPanelModal({
 
   if (!isOpen || !isAdmin) return null;
 
+  const resolveChosenModel = (tier: KaggleTierId): string => {
+    if (tier === 'uncensored_32b') {
+      return dual32bPreset === '__custom__' ? dual32bCustomModel.trim() : dual32bPreset;
+    }
+    return fast14bPreset === '__custom__' ? fast14bCustomModel.trim() : fast14bPreset;
+  };
+
   const handleSave = async () => {
     if (!googleToken || !config) return;
     setSaving(true);
@@ -213,6 +214,13 @@ export function AdminPanelModal({
         globalSystemPrompt: config.globalSystemPrompt,
         kaggleBaseUrl: config.kaggleBaseUrl,
         kaggleApiKey: kaggleKeyInput.trim() || undefined,
+        kaggleConfig: {
+          fast14bSlug: fast14bSlug.trim() || DEFAULT_FAST_14B_SLUG,
+          dual32bSlug: dual32bSlug.trim() || DEFAULT_DUAL_32B_SLUG,
+          fast14bModelId: resolveChosenModel('fast_14b') || FAST_14B_PRESETS[0].id,
+          dual32bModelId: resolveChosenModel('uncensored_32b') || DUAL_32B_PRESETS[0].id,
+          idleTimeoutMinutes: kaggleIdleMinutes,
+        },
         keys: {
           gemini: keyInputs.gemini.trim() || undefined,
           groq: keyInputs.groq.trim() || undefined,
@@ -257,10 +265,13 @@ export function AdminPanelModal({
     }
   };
 
-  const handleStartKaggleGpu = async () => {
+  const handleStartKaggleTier = async (tier: KaggleTierId) => {
     if (!googleToken) return;
-    const chosenModel =
-      kagglePreset === '__custom__' ? kaggleCustomModel.trim() : kagglePreset;
+    const chosenModel = resolveChosenModel(tier);
+    const chosenSlug =
+      tier === 'uncensored_32b'
+        ? dual32bSlug.trim() || DEFAULT_DUAL_32B_SLUG
+        : fast14bSlug.trim() || DEFAULT_FAST_14B_SLUG;
     if (!chosenModel) {
       setError('Please enter a valid Hugging Face GGUF / Ollama model ID.');
       return;
@@ -269,16 +280,54 @@ export function AdminPanelModal({
     setError('');
     setStatusMsg('');
     try {
-      const st = await startKaggleGpu(googleToken, chosenModel, kaggleIdleMinutes, kaggleTier);
+      const accel = tier === 'uncensored_32b' ? 'dual-t4' : 'single-t4';
+      const st = await startKaggleGpu(googleToken, chosenModel, kaggleIdleMinutes, accel, {
+        tier,
+        notebookSlug: chosenSlug,
+      });
       setKaggleStatus(st);
       setStatusMsg(
-        `Kaggle ${kaggleTier === 'dual-t4' ? 'Dual-T4 (32B)' : 'Fast Single-T4 (14B)'} GPU pushed & starting...`
+        tier === 'uncensored_32b'
+          ? `Notebook 2 (${chosenSlug}) pushed for 32B Uncensored on Dual-T4...`
+          : `Notebook 1 (${chosenSlug}) pushed for Fast 14B...`
       );
       onConfigSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to start Kaggle GPU');
     } finally {
       setKaggleBusy(false);
+    }
+  };
+
+  const handleCopy32bAutoConnectCell = async () => {
+    if (!googleToken) return;
+    const chosenModel = resolveChosenModel('uncensored_32b');
+    const chosenSlug = dual32bSlug.trim() || DEFAULT_DUAL_32B_SLUG;
+    if (!chosenModel) {
+      setError('Please enter a valid 32B Hugging Face GGUF / Ollama model ID.');
+      return;
+    }
+    setCellBusy(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      const res = await fetchKaggleAutoConnectCell(googleToken, {
+        tier: 'uncensored_32b',
+        modelId: chosenModel,
+        idleTimeoutMinutes: kaggleIdleMinutes,
+        notebookSlug: chosenSlug,
+      });
+      setGeneratedCellPreview(res.script);
+      await navigator.clipboard.writeText(res.script);
+      setCopiedCell(true);
+      setTimeout(() => setCopiedCell(false), 3000);
+      setStatusMsg(
+        `Copied pre-wired 32B cell for "${res.notebookSlug}" (${res.authMode === 'register_token' ? 'KAGGLE_REGISTER_TOKEN' : 'KAGGLE_WEBHOOK_SECRET'}). Paste into Kaggle, select GPU T4 x2 + Internet On, and click Run All.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate 32B auto-connect cell');
+    } finally {
+      setCellBusy(false);
     }
   };
 
@@ -306,17 +355,15 @@ export function AdminPanelModal({
       setError('Enter a https://....trycloudflare.com/v1 tunnel URL.');
       return;
     }
-    const chosenModel =
-      kagglePreset === '__custom__' ? kaggleCustomModel.trim() : kagglePreset;
+    const chosenModel = resolveChosenModel('uncensored_32b') || DUAL_32B_PRESETS[0].id;
     setKaggleBusy(true);
     setError('');
     setStatusMsg('');
     try {
-      const st = await connectManualKaggleTunnel(
-        googleToken,
-        url,
-        chosenModel || 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M'
-      );
+      const st = await connectManualKaggleTunnel(googleToken, url, chosenModel, {
+        tier: 'uncensored_32b',
+        notebookSlug: dual32bSlug.trim() || DEFAULT_DUAL_32B_SLUG,
+      });
       setKaggleStatus(st);
       setStatusMsg('Manual Kaggle tunnel connected & Online!');
       onConfigSaved();
@@ -437,117 +484,75 @@ export function AdminPanelModal({
 
         {config && (
           <div className="space-y-6 text-sm">
-            {/* Kaggle Uncensored GPU (Dual-T4 1-Click Automation) */}
-            <div className="rounded-2xl border border-[#0B57D0]/30 bg-[#F8FAFD] p-4 dark:border-[#A8C7FA]/30 dark:bg-[#131314]">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            {/* Kaggle Uncensored GPU — Dedicated 2-Notebook Automation */}
+            <div className="space-y-3 rounded-2xl border border-[#0B57D0]/30 bg-[#F8FAFD] p-4 dark:border-[#A8C7FA]/30 dark:bg-[#131314]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Cpu className="h-4 w-4 text-[#0B57D0] dark:text-[#A8C7FA]" />
-                  <h3 className="text-sm font-semibold">Kaggle Uncensored GPU</h3>
+                  <h3 className="text-sm font-semibold">Kaggle Uncensored GPU (2-Notebook Setup)</h3>
                 </div>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    kaggleStatus?.state === 'online'
-                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                      : kaggleStatus?.state === 'starting'
-                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                        : kaggleStatus?.state === 'stopping'
-                          ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                          : 'bg-black/10 text-[#5F6368] dark:bg-white/10 dark:text-[#9AA0A6]'
-                  }`}
-                >
+                <div className="flex items-center gap-2">
+                  <label className="flex items-center gap-1.5 text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
+                    <span>Idle sleep (min):</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={115}
+                      value={kaggleIdleMinutes}
+                      onChange={(e) =>
+                        setKaggleIdleMinutes(Math.max(5, Math.min(115, Number(e.target.value) || 15)))
+                      }
+                      className="w-16 rounded-lg border border-[#E3E3E3] bg-white px-2 py-0.5 text-xs outline-none dark:border-[#3C4043] dark:bg-[#1E1F20]"
+                    />
+                  </label>
                   <span
-                    className={`h-1.5 w-1.5 rounded-full ${
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                       kaggleStatus?.state === 'online'
-                        ? 'bg-emerald-500'
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                         : kaggleStatus?.state === 'starting'
-                          ? 'animate-pulse bg-amber-500'
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
                           : kaggleStatus?.state === 'stopping'
-                            ? 'animate-pulse bg-rose-500'
-                            : 'bg-[#5F6368]'
+                            ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                            : 'bg-black/10 text-[#5F6368] dark:bg-white/10 dark:text-[#9AA0A6]'
                     }`}
-                  />
-                  {kaggleStatus?.state === 'online'
-                    ? 'Online'
-                    : kaggleStatus?.state === 'starting'
-                      ? kaggleStatus.stage || 'Starting (~2-3 min)'
-                      : kaggleStatus?.state === 'stopping'
-                        ? 'Stopping...'
-                        : 'Offline'}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
-                    GPU Tier
-                  </label>
-                  <select
-                    value={kaggleTier}
-                    onChange={(e) => {
-                      const nextTier = e.target.value as KaggleAcceleratorTier;
-                      setKaggleTier(nextTier);
-                      setKagglePreset(KAGGLE_PRESET_MODELS[nextTier][0].id);
-                    }}
-                    disabled={kaggleStatus?.state === 'starting' || kaggleStatus?.state === 'online'}
-                    className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none disabled:opacity-60 dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
                   >
-                    <option value="single-t4">Fast Single-T4 • 14B Uncensored</option>
-                    <option value="dual-t4">Dual-T4 • 32B Uncensored</option>
-                  </select>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
-                    Uncensored Model
-                  </label>
-                  <select
-                    value={kagglePreset}
-                    onChange={(e) => setKagglePreset(e.target.value)}
-                    disabled={kaggleStatus?.state === 'starting' || kaggleStatus?.state === 'online'}
-                    className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none disabled:opacity-60 dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
-                  >
-                    {KAGGLE_PRESET_MODELS[kaggleTier].map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
-                    Idle Auto-Sleep (min)
-                  </label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={115}
-                    value={kaggleIdleMinutes}
-                    onChange={(e) =>
-                      setKaggleIdleMinutes(Math.max(5, Math.min(115, Number(e.target.value) || 15)))
-                    }
-                    disabled={kaggleStatus?.state === 'starting' || kaggleStatus?.state === 'online'}
-                    className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none disabled:opacity-60 dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
-                  />
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        kaggleStatus?.state === 'online'
+                          ? 'bg-emerald-500'
+                          : kaggleStatus?.state === 'starting'
+                            ? 'animate-pulse bg-amber-500'
+                            : kaggleStatus?.state === 'stopping'
+                              ? 'animate-pulse bg-rose-500'
+                              : 'bg-[#5F6368]'
+                      }`}
+                    />
+                    {kaggleStatus?.state === 'online'
+                      ? kaggleStatus.tier === 'uncensored_32b' || kaggleStatus.gpuTier === 'dual-t4'
+                        ? 'Online • 32B'
+                        : 'Online • 14B'
+                      : kaggleStatus?.state === 'starting'
+                        ? kaggleStatus.stage || 'Starting...'
+                        : kaggleStatus?.state === 'stopping'
+                          ? 'Stopping...'
+                          : 'Offline'}
+                  </span>
                 </div>
               </div>
-
-              {kagglePreset === '__custom__' && (
-                <div className="mt-2">
-                  <input
-                    type="text"
-                    value={kaggleCustomModel}
-                    onChange={(e) => setKaggleCustomModel(e.target.value)}
-                    placeholder="hf.co/user/model-GGUF:Q4_K_M"
-                    className="w-full rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#1E1F20] sm:text-xs"
-                  />
-                </div>
-              )}
 
               {(kaggleStatus?.state === 'online' || kaggleStatus?.state === 'starting') && (
-                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-[#E3E3E3] bg-white px-3 py-2 text-[11px] text-[#5F6368] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#9AA0A6]">
                   <span>
-                    Model: <strong className="text-[#1F1F1F] dark:text-[#E3E3E3]">{kaggleStatus.activeModel}</strong>
+                    Active Notebook:{' '}
+                    <strong className="text-[#1F1F1F] dark:text-[#E3E3E3]">
+                      {kaggleStatus.notebookSlug || DEFAULT_FAST_14B_SLUG}
+                    </strong>
+                  </span>
+                  <span>
+                    Model:{' '}
+                    <strong className="text-[#1F1F1F] dark:text-[#E3E3E3]">
+                      {kaggleStatus.activeModel || '—'}
+                    </strong>
                   </span>
                   <span>Uptime: {formatDuration(kaggleStatus.uptimeSeconds)}</span>
                   {kaggleStatus.state === 'online' && (
@@ -557,38 +562,212 @@ export function AdminPanelModal({
               )}
 
               {kaggleStatus?.error && (
-                <p className="mt-2 rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-500">
+                <p className="rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-500">
                   {kaggleStatus.error}
                 </p>
               )}
 
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleStartKaggleGpu()}
-                  disabled={
-                    kaggleBusy ||
-                    kaggleStatus?.state === 'starting' ||
-                    kaggleStatus?.state === 'online'
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F]"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>Start GPU</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleStopKaggleGpu()}
-                  disabled={kaggleBusy || !kaggleStatus || kaggleStatus.state === 'offline'}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  <span>Stop GPU</span>
-                </button>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {/* Notebook 1 — Fast 14B */}
+                <div className="flex flex-col justify-between rounded-2xl border border-[#E3E3E3] bg-white p-3.5 dark:border-[#3C4043] dark:bg-[#1E1F20]">
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold">Notebook 1 — Fast 14B</div>
+                        <div className="text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
+                          Existing fast notebook (untouched slug)
+                        </div>
+                      </div>
+                      <span className="rounded-full bg-black/5 px-2 py-0.5 text-[10px] font-medium text-[#5F6368] dark:bg-white/10 dark:text-[#9AA0A6]">
+                        14B • T4
+                      </span>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+                        Notebook Slug
+                      </label>
+                      <input
+                        type="text"
+                        value={fast14bSlug}
+                        onChange={(e) => setFast14bSlug(e.target.value)}
+                        placeholder={DEFAULT_FAST_14B_SLUG}
+                        className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 font-mono text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+                        14B Model Preset
+                      </label>
+                      <select
+                        value={fast14bPreset}
+                        onChange={(e) => setFast14bPreset(e.target.value)}
+                        className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
+                      >
+                        {FAST_14B_PRESETS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {fast14bPreset === '__custom__' && (
+                      <input
+                        type="text"
+                        value={fast14bCustomModel}
+                        onChange={(e) => setFast14bCustomModel(e.target.value)}
+                        placeholder="hf.co/user/model-14B-GGUF:Q4_K_M"
+                        className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
+                      />
+                    )}
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleStartKaggleTier('fast_14b')}
+                      disabled={kaggleBusy}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Start 14B</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleStopKaggleGpu()}
+                      disabled={kaggleBusy || !kaggleStatus || kaggleStatus.state === 'offline'}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
+                    >
+                      <Square className="h-3 w-3" />
+                      <span>Stop</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Notebook 2 — Uncensored 32B (GPU T4 x2) */}
+                <div className="flex flex-col justify-between rounded-2xl border border-[#0B57D0]/40 bg-white p-3.5 dark:border-[#A8C7FA]/40 dark:bg-[#1E1F20]">
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold">Notebook 2 — Uncensored 32B</div>
+                        <div className="text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
+                          Dedicated Dual-T4 (~30 GB VRAM)
+                        </div>
+                      </div>
+                      <span className="rounded-full bg-[#E8F0FE] px-2 py-0.5 text-[10px] font-semibold text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]">
+                        GPU T4 x2
+                      </span>
+                    </div>
+
+                    <p className="rounded-lg bg-amber-500/10 px-2.5 py-1 text-[10px] font-medium text-amber-800 dark:text-amber-200">
+                      Use GPU T4 x2 + Internet On (do NOT select TPU v5e-8).
+                    </p>
+
+                    <div>
+                      <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+                        Notebook Slug
+                      </label>
+                      <input
+                        type="text"
+                        value={dual32bSlug}
+                        onChange={(e) => setDual32bSlug(e.target.value)}
+                        placeholder={DEFAULT_DUAL_32B_SLUG}
+                        className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 font-mono text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+                        32B Uncensored Preset
+                      </label>
+                      <select
+                        value={dual32bPreset}
+                        onChange={(e) => setDual32bPreset(e.target.value)}
+                        className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
+                      >
+                        {DUAL_32B_PRESETS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {dual32bPreset === '__custom__' && (
+                      <input
+                        type="text"
+                        value={dual32bCustomModel}
+                        onChange={(e) => setDual32bCustomModel(e.target.value)}
+                        placeholder="hf.co/bartowski/model-32B-GGUF:Q4_K_M"
+                        className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
+                      />
+                    )}
+                  </div>
+
+                  <div className="mt-3 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleStartKaggleTier('uncensored_32b')}
+                        disabled={kaggleBusy}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>Start 32B</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleStopKaggleGpu()}
+                        disabled={kaggleBusy || !kaggleStatus || kaggleStatus.state === 'offline'}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
+                      >
+                        <Square className="h-3 w-3" />
+                        <span>Stop</span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy32bAutoConnectCell()}
+                      disabled={cellBusy}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-full border border-[#0B57D0]/40 bg-[#E8F0FE] px-3 py-1.5 text-xs font-medium text-[#0B57D0] hover:bg-[#D2E3FC] disabled:opacity-50 dark:border-[#A8C7FA]/40 dark:bg-[#282A2C] dark:text-[#A8C7FA] dark:hover:bg-[#3C4043]"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>
+                        {cellBusy
+                          ? 'Generating 32B Cell...'
+                          : copiedCell
+                            ? 'Copied 32B Auto-Connect Cell!'
+                            : 'Copy 32B Auto-Connect Kaggle Cell'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
               </div>
 
+              {generatedCellPreview && (
+                <div className="border-t border-[#E3E3E3] pt-2 dark:border-[#3C4043]">
+                  <button
+                    type="button"
+                    onClick={() => setShowCellPreview((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0B57D0] hover:underline dark:text-[#A8C7FA]"
+                  >
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${showCellPreview ? 'rotate-180' : ''}`}
+                    />
+                    <span>Preview generated 32B cell (contains live run token — admin only)</span>
+                  </button>
+                  {showCellPreview && (
+                    <pre className="jimmy-scroll mt-2 max-h-44 overflow-auto rounded-xl border border-[#E3E3E3] bg-white p-2.5 text-[10px] leading-relaxed dark:border-[#3C4043] dark:bg-[#1E1F20]">
+                      {generatedCellPreview}
+                    </pre>
+                  )}
+                </div>
+              )}
+
               {/* Quick Manual Tunnel URL Fallback */}
-              <div className="mt-3 border-t border-[#E3E3E3] pt-2.5 dark:border-[#3C4043]">
+              <div className="border-t border-[#E3E3E3] pt-2.5 dark:border-[#3C4043]">
                 <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
                   Manual Tunnel URL Fallback (optional, if Kaggle queue is slow)
                 </label>
@@ -610,50 +789,6 @@ export function AdminPanelModal({
                     <span>Connect Tunnel</span>
                   </button>
                 </div>
-              </div>
-
-              {/* Collapsible Manual Notebook Cell Snippet */}
-              <div className="mt-2.5 border-t border-[#E3E3E3] pt-2 dark:border-[#3C4043]">
-                <button
-                  type="button"
-                  onClick={() => setShowNotebookCell((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0B57D0] hover:underline dark:text-[#A8C7FA]"
-                >
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 transition-transform ${showNotebookCell ? 'rotate-180' : ''}`}
-                  />
-                  <span>Manual Notebook Cell (for Run All / Save &amp; Run All / notebookcb51bda80e)</span>
-                </button>
-                {showNotebookCell && (
-                  <div className="mt-2 space-y-1.5">
-                    <div className="flex items-center justify-between text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
-                      <span>Uses Kaggle Secret: JIMMY_WEBHOOK_SECRET (auto-registers &amp; auto-sleeps)</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const model =
-                            kagglePreset === '__custom__'
-                              ? kaggleCustomModel.trim() || KAGGLE_PRESET_MODELS[kaggleTier][0].id
-                              : kagglePreset;
-                          void navigator.clipboard.writeText(buildManualNotebookSnippet(model));
-                          setCopiedCell(true);
-                          setTimeout(() => setCopiedCell(false), 2000);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-full border border-[#E3E3E3] px-2.5 py-0.5 text-[10px] font-medium hover:bg-black/5 dark:border-[#3C4043]"
-                      >
-                        <Copy className="h-3 w-3" />
-                        <span>{copiedCell ? 'Copied!' : 'Copy Cell'}</span>
-                      </button>
-                    </div>
-                    <pre className="jimmy-scroll max-h-44 overflow-auto rounded-xl border border-[#E3E3E3] bg-white p-2.5 text-[10px] leading-relaxed dark:border-[#3C4043] dark:bg-[#1E1F20]">
-                      {buildManualNotebookSnippet(
-                        kagglePreset === '__custom__'
-                          ? kaggleCustomModel.trim() || KAGGLE_PRESET_MODELS[kaggleTier][0].id
-                          : kagglePreset
-                      )}
-                    </pre>
-                  </div>
-                )}
               </div>
             </div>
 

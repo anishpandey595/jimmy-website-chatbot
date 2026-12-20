@@ -3,7 +3,10 @@ import {
   WORKER_URL,
   type ApprovedUserRule,
   type KaggleAcceleratorTier,
+  type KaggleAutoConnectCellResponse,
   type KaggleGpuStatusResponse,
+  type KaggleNotebookConfig,
+  type KaggleTierId,
   type ModelDefinition,
   type ProviderCapConfig,
   type ProviderId,
@@ -83,6 +86,7 @@ export async function saveAdminConfig(
     globalSystemPrompt?: string;
     kaggleBaseUrl?: string;
     kaggleApiKey?: string;
+    kaggleConfig?: Partial<KaggleNotebookConfig>;
     keys?: Partial<Record<'gemini' | 'groq' | 'nvidia' | 'grok', string>>;
     models?: ModelDefinition[];
     approvedUsers?: ApprovedUserRule[];
@@ -140,17 +144,47 @@ export async function startKaggleGpu(
   token: string,
   modelId: string,
   idleTimeoutMinutes: number,
-  acceleratorTier: KaggleAcceleratorTier = 'single-t4'
+  acceleratorTier: KaggleAcceleratorTier = 'single-t4',
+  options?: { tier?: KaggleTierId; notebookSlug?: string }
 ): Promise<KaggleGpuStatusResponse> {
   const res = await workerFetch('/api/admin/kaggle/start', token, {
     method: 'POST',
-    body: JSON.stringify({ modelId, idleTimeoutMinutes, acceleratorTier }),
+    body: JSON.stringify({
+      modelId,
+      idleTimeoutMinutes,
+      acceleratorTier,
+      tier: options?.tier || (acceleratorTier === 'dual-t4' ? 'uncensored_32b' : 'fast_14b'),
+      notebookSlug: options?.notebookSlug,
+    }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { error?: string }).error || `Failed to start GPU (${res.status})`);
   }
   return (await res.json()) as KaggleGpuStatusResponse;
+}
+
+export async function fetchKaggleAutoConnectCell(
+  token: string,
+  payload: {
+    tier: KaggleTierId;
+    modelId?: string;
+    idleTimeoutMinutes?: number;
+    notebookSlug?: string;
+  }
+): Promise<KaggleAutoConnectCellResponse> {
+  const res = await workerFetch('/api/admin/kaggle/cell', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...payload,
+      acceleratorTier: payload.tier === 'uncensored_32b' ? 'dual-t4' : 'single-t4',
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to generate cell (${res.status})`);
+  }
+  return (await res.json()) as KaggleAutoConnectCellResponse;
 }
 
 export async function stopKaggleGpu(token: string): Promise<KaggleGpuStatusResponse> {
@@ -167,11 +201,18 @@ export async function stopKaggleGpu(token: string): Promise<KaggleGpuStatusRespo
 export async function connectManualKaggleTunnel(
   token: string,
   tunnelUrl: string,
-  modelId: string
+  modelId: string,
+  options?: { tier?: KaggleTierId; notebookSlug?: string }
 ): Promise<KaggleGpuStatusResponse> {
   const res = await workerFetch('/api/admin/kaggle/manual', token, {
     method: 'POST',
-    body: JSON.stringify({ tunnelUrl, modelId }),
+    body: JSON.stringify({
+      tunnelUrl,
+      modelId,
+      tier: options?.tier,
+      gpuTier: options?.tier === 'uncensored_32b' ? 'dual-t4' : undefined,
+      notebookSlug: options?.notebookSlug,
+    }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

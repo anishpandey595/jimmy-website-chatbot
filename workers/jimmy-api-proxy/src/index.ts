@@ -1,4 +1,19 @@
-import { generateKaggleGpuScript, sanitizeKaggleModelId } from './kaggleScript';
+import {
+  DEFAULT_DUAL_32B_MODEL,
+  DEFAULT_DUAL_32B_SLUG,
+  DEFAULT_FAST_14B_MODEL,
+  DEFAULT_FAST_14B_SLUG,
+  DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
+  generateKaggle32bAutoConnectCell,
+  generateKaggleGpuScript,
+  isDowngradedModelFor32b,
+  normalizeKaggleSlug,
+  resolveKaggleTierConfig,
+  sanitizeKaggleModelId,
+  type KaggleAcceleratorTier,
+  type KaggleNotebookConfig,
+  type KaggleTierId,
+} from './kaggleScript';
 import { handleAuthRoute } from './auth';
 import { handleTtsRequest } from './tts';
 import { handleGenerateImageRequest } from './media';
@@ -40,10 +55,10 @@ interface ApprovedUserRule {
 }
 
 type KaggleRuntimeState = 'offline' | 'starting' | 'online' | 'stopping';
-type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
 
 interface KaggleRuntimeInfo {
   state: KaggleRuntimeState;
+  tier?: KaggleTierId;
   acceleratorTier?: KaggleAcceleratorTier;
   gpuTier?: KaggleAcceleratorTier;
   notebookSlug?: string;
@@ -94,6 +109,7 @@ interface StoredAdminState {
   globalSystemPrompt: string;
   kaggleBaseUrl: string;
   kaggleApiKeyEnc?: string;
+  kaggleConfig?: KaggleNotebookConfig;
   encryptedKeys: Partial<Record<'gemini' | 'groq' | 'nvidia' | 'grok', string>>;
   models: ModelInfo[];
   approvedUsers: Record<string, ApprovedUserRule>;
@@ -168,6 +184,7 @@ const DEFAULT_ADMIN_STATE: StoredAdminState = {
   globalSystemPrompt:
     'You are Jimmy, a helpful, accurate, and concise AI assistant. Use clean Markdown, LaTeX math ($...$ / $$...$$), and fenced code blocks when helpful.',
   kaggleBaseUrl: '',
+  kaggleConfig: DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
   encryptedKeys: {},
   models: DEFAULT_MODELS,
   approvedUsers: {},
@@ -352,9 +369,16 @@ function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) 
   const idleCountdownSeconds =
     effectiveState === 'online' ? Math.max(0, idleLimitSec - idleElapsedSec) : 0;
 
+  const resolvedTier: KaggleTierId =
+    runtime.tier ||
+    (runtime.gpuTier === 'dual-t4' || runtime.acceleratorTier === 'dual-t4'
+      ? 'uncensored_32b'
+      : 'fast_14b');
+
   return {
     state: effectiveState,
     status: effectiveState,
+    tier: resolvedTier,
     acceleratorTier: runtime.acceleratorTier || runtime.gpuTier || 'single-t4',
     gpuTier: runtime.gpuTier || runtime.acceleratorTier || 'single-t4',
     notebookSlug: runtime.notebookSlug || runtime.kernelSlug || null,
@@ -595,6 +619,10 @@ async function loadAdminState(env: Env): Promise<StoredAdminState> {
   return {
     ...DEFAULT_ADMIN_STATE,
     ...stored,
+    kaggleConfig: {
+      ...DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
+      ...(stored.kaggleConfig || {}),
+    },
     models: stored.models && stored.models.length > 0 ? stored.models : DEFAULT_MODELS,
     encryptedKeys: stored.encryptedKeys || {},
     approvedUsers: stored.approvedUsers || {},
@@ -661,11 +689,16 @@ async function getAllowedModelsForUser(
     );
     for (const kid of kaggleIds) {
       if (!baseModels.some((m) => m.id === kid)) {
+        const is32b =
+          runtime.tier === 'uncensored_32b' ||
+          runtime.gpuTier === 'dual-t4' ||
+          /32b/i.test(kid);
+        const tierLabel = is32b ? 'Kaggle 32B' : 'Kaggle 14B';
         baseModels.push({
           id: kid,
-          name: `${kid.split('/').pop() || kid} (Kaggle GPU)`,
+          name: `${kid.split('/').pop() || kid} (${tierLabel})`,
           provider: 'kaggle',
-          badges: ['Reasoning', 'Code'],
+          badges: is32b ? ['Reasoning', 'Code'] : ['Fast', 'Code'],
           enabled: true,
         });
       }
@@ -902,6 +935,7 @@ export default {
           runToken?: string;
           notebookSlug?: string;
           gpuTier?: KaggleAcceleratorTier;
+          tier?: KaggleTierId;
         };
         let validatedUrl = '';
         try {
@@ -916,9 +950,12 @@ export default {
         }
 
         const now = Date.now();
-        const runtime = await loadKaggleRuntime(env);
+        const [runtime, state] = await Promise.all([
+          loadKaggleRuntime(env),
+          loadAdminState(env),
+        ]);
         const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
-        const superseded = runtime.supersededRunTokens || [];
+        const superseded = [...(runtime.supersededRunTokens || [])];
         if (incomingToken && superseded.includes(incomingToken)) {
           return jsonResponse(
             { ok: false, action: 'stop', stop: true, reason: 'superseded' },
@@ -927,6 +964,11 @@ export default {
             env
           );
         }
+        // If a brand-new runToken registers, supersede the previous active runToken atomically
+        if (incomingToken && runtime.activeRunToken && runtime.activeRunToken !== incomingToken) {
+          superseded.push(runtime.activeRunToken);
+        }
+        const boundedSuperseded = superseded.slice(-20);
 
         const activeModelId =
           (typeof body.modelId === 'string' && body.modelId.trim()) ||
@@ -966,20 +1008,28 @@ export default {
             ? Math.min(115, Math.floor(body.idleTimeoutMinutes))
             : runtime.idleTimeoutMinutes || 15;
 
+        const savedCfg = state.kaggleConfig || DEFAULT_KAGGLE_NOTEBOOK_CONFIG;
         const notebookSlug =
           typeof body.notebookSlug === 'string' && body.notebookSlug.trim()
             ? body.notebookSlug.trim()
-            : runtime.notebookSlug || 'jimmy-uncensored-gpu';
-        const gpuTier: KaggleAcceleratorTier =
+            : runtime.notebookSlug || savedCfg.fast14bSlug || DEFAULT_FAST_14B_SLUG;
+
+        const isDual32b =
+          body.tier === 'uncensored_32b' ||
           body.gpuTier === 'dual-t4' ||
+          notebookSlug === savedCfg.dual32bSlug ||
+          notebookSlug === DEFAULT_DUAL_32B_SLUG ||
           notebookSlug === 'notebookcb51bda80e' ||
-          activeModelId.includes('32B')
-            ? 'dual-t4'
-            : 'single-t4';
+          /32b/i.test(notebookSlug) ||
+          /32b/i.test(activeModelId);
+
+        const gpuTier: KaggleAcceleratorTier = isDual32b ? 'dual-t4' : 'single-t4';
+        const tier: KaggleTierId = isDual32b ? 'uncensored_32b' : 'fast_14b';
 
         const updated: KaggleRuntimeInfo = {
           ...runtime,
           state: 'online',
+          tier,
           acceleratorTier: gpuTier,
           gpuTier,
           notebookSlug,
@@ -990,24 +1040,28 @@ export default {
           activeModelId: activeModelId || activeModels[0] || '',
           activeModels,
           idleTimeoutMinutes,
-          startedAt: runtime.startedAt || now,
+          startedAt:
+            incomingToken && runtime.activeRunToken !== incomingToken
+              ? now
+              : runtime.startedAt || now,
           registeredAt: now,
           lastHeartbeat: now,
           lastActivity: now,
           stopRequested: false,
           activeRunToken: incomingToken || '',
-          stage: incomingToken
-            ? 'Online'
-            : gpuTier === 'dual-t4'
+          supersededRunTokens: boundedSuperseded,
+          stage:
+            gpuTier === 'dual-t4'
               ? 'Online (32B Dual-T4)'
-              : 'Online (Manual Run)',
+              : incomingToken
+                ? 'Online (14B Fast)'
+                : 'Online (Manual Run)',
           kaggleKernelStatus: 'running',
           error: undefined,
         };
         await saveKaggleRuntime(env, updated);
 
         // Also sync state.kaggleBaseUrl for admin panel visibility
-        const state = await loadAdminState(env);
         state.kaggleBaseUrl = validatedUrl;
         await env.JIMMY_KV.put(ADMIN_STATE_KV_KEY, JSON.stringify(state));
 
@@ -1016,6 +1070,7 @@ export default {
             ok: true,
             status: 'online',
             state: 'online',
+            tier,
             notebookSlug,
             gpuTier,
             tunnelUrl: validatedUrl,
@@ -1032,23 +1087,64 @@ export default {
           stage?: string;
           detail?: string;
           runToken?: string;
+          modelId?: string;
+          notebookSlug?: string;
+          gpuTier?: KaggleAcceleratorTier;
+          tier?: KaggleTierId;
         };
         const runtime = await loadKaggleRuntime(env);
         const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
         if (incomingToken && (runtime.supersededRunTokens || []).includes(incomingToken)) {
           return jsonResponse({ ok: false, action: 'stop', stop: true }, 200, origin, env);
         }
-        // Never downgrade an already-online session back to starting
-        if (runtime.state === 'online') {
+        const rawStage = (body.stage || runtime.stage || 'Starting').trim().slice(0, 80);
+        const isSameOrNewRun =
+          !runtime.activeRunToken || !incomingToken || incomingToken === runtime.activeRunToken;
+        // Never downgrade an already-online session from the same run back to starting
+        if (runtime.state === 'online' && isSameOrNewRun && rawStage.toLowerCase() !== 'online') {
           return jsonResponse({ ok: true, state: 'online' }, 200, origin, env);
         }
-        if (runtime.state === 'starting' || !incomingToken) {
+        const nextTier: KaggleTierId | undefined =
+          body.tier === 'uncensored_32b' || body.tier === 'fast_14b'
+            ? body.tier
+            : body.gpuTier === 'dual-t4'
+              ? 'uncensored_32b'
+              : runtime.tier;
+        const nextGpuTier: KaggleAcceleratorTier | undefined =
+          nextTier === 'uncensored_32b'
+            ? 'dual-t4'
+            : body.gpuTier === 'single-t4' || body.gpuTier === 'dual-t4'
+              ? body.gpuTier
+              : runtime.gpuTier;
+
+        if (
+          runtime.state === 'starting' ||
+          runtime.state === 'offline' ||
+          !isSameOrNewRun ||
+          !incomingToken
+        ) {
+          const now = Date.now();
           const updated: KaggleRuntimeInfo = {
             ...runtime,
-            state: 'starting',
-            stage: (body.stage || runtime.stage || 'Starting').slice(0, 80),
-            lastHeartbeat: Date.now(),
+            state: rawStage.toLowerCase() === 'online' && runtime.tunnelUrl ? 'online' : 'starting',
+            tier: nextTier,
+            gpuTier: nextGpuTier,
+            acceleratorTier: nextGpuTier,
+            notebookSlug:
+              typeof body.notebookSlug === 'string' && body.notebookSlug.trim()
+                ? body.notebookSlug.trim()
+                : runtime.notebookSlug,
+            activeModelId:
+              typeof body.modelId === 'string' && body.modelId.trim()
+                ? body.modelId.trim()
+                : runtime.activeModelId,
+            activeRunToken: incomingToken || runtime.activeRunToken || '',
+            stage: rawStage,
+            startedAt: runtime.state === 'offline' ? now : runtime.startedAt || now,
+            lastHeartbeat: now,
             kaggleKernelStatus: 'running',
+            stopRequested: false,
+            error: undefined,
           };
           await saveKaggleRuntime(env, updated);
         }
@@ -1062,6 +1158,7 @@ export default {
           modelId?: string;
           notebookSlug?: string;
           gpuTier?: KaggleAcceleratorTier;
+          tier?: KaggleTierId;
         };
         const now = Date.now();
         const runtime = await loadKaggleRuntime(env);
@@ -1101,6 +1198,9 @@ export default {
         if (typeof body.notebookSlug === 'string' && body.notebookSlug.trim()) {
           runtime.notebookSlug = body.notebookSlug.trim();
         }
+        if (body.tier === 'uncensored_32b' || body.tier === 'fast_14b') {
+          runtime.tier = body.tier;
+        }
         if (body.gpuTier === 'dual-t4' || body.gpuTier === 'single-t4') {
           runtime.gpuTier = body.gpuTier;
           runtime.acceleratorTier = body.gpuTier;
@@ -1137,7 +1237,11 @@ export default {
         const runtime = await loadKaggleRuntime(env);
         const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
         // Do not let a superseded run's cleanup overwrite a newer active run
-        if (incomingToken && runtime.activeRunToken && incomingToken !== runtime.activeRunToken) {
+        if (
+          incomingToken &&
+          ((runtime.supersededRunTokens || []).includes(incomingToken) ||
+            (runtime.activeRunToken && incomingToken !== runtime.activeRunToken))
+        ) {
           return jsonResponse({ ok: true, ignored: true }, 200, origin, env);
         }
 
@@ -1231,6 +1335,7 @@ export default {
             globalSystemPrompt: state.globalSystemPrompt,
             kaggleBaseUrl: state.kaggleBaseUrl,
             kaggleKeyConfigured: Boolean(kaggleKey),
+            kaggleConfig: state.kaggleConfig || DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
             providers: {
               gemini: maskKey(gemini),
               groq: maskKey(groq),
@@ -1253,6 +1358,7 @@ export default {
           globalSystemPrompt?: string;
           kaggleBaseUrl?: string;
           kaggleApiKey?: string;
+          kaggleConfig?: Partial<KaggleNotebookConfig>;
           keys?: Partial<Record<'gemini' | 'groq' | 'nvidia' | 'grok', string>>;
           models?: ModelInfo[];
           approvedUsers?: ApprovedUserRule[];
@@ -1267,6 +1373,58 @@ export default {
           state.kaggleBaseUrl = body.kaggleBaseUrl.trim()
             ? validateExternalHttpsUrl(body.kaggleBaseUrl)
             : '';
+        }
+        if (body.kaggleConfig) {
+          const prev = state.kaggleConfig || DEFAULT_KAGGLE_NOTEBOOK_CONFIG;
+          try {
+            const fast14bSlug = normalizeKaggleSlug(
+              body.kaggleConfig.fast14bSlug,
+              prev.fast14bSlug || DEFAULT_FAST_14B_SLUG
+            );
+            const dual32bSlug = normalizeKaggleSlug(
+              body.kaggleConfig.dual32bSlug,
+              prev.dual32bSlug || DEFAULT_DUAL_32B_SLUG
+            );
+            if (fast14bSlug === dual32bSlug) {
+              return jsonResponse(
+                { error: 'Fast 14B and Uncensored 32B notebook slugs must be different.' },
+                400,
+                origin,
+                env
+              );
+            }
+            const fast14bModelId = sanitizeKaggleModelId(
+              body.kaggleConfig.fast14bModelId || prev.fast14bModelId || DEFAULT_FAST_14B_MODEL
+            );
+            const dual32bModelId = sanitizeKaggleModelId(
+              body.kaggleConfig.dual32bModelId || prev.dual32bModelId || DEFAULT_DUAL_32B_MODEL
+            );
+            if (isDowngradedModelFor32b(dual32bModelId)) {
+              return jsonResponse(
+                { error: 'The 32B notebook preset cannot be set to a 14B/smaller model.' },
+                400,
+                origin,
+                env
+              );
+            }
+            state.kaggleConfig = {
+              fast14bSlug,
+              dual32bSlug,
+              fast14bModelId,
+              dual32bModelId,
+              idleTimeoutMinutes: Math.max(
+                5,
+                Math.min(115, Number(body.kaggleConfig.idleTimeoutMinutes) || prev.idleTimeoutMinutes || 15)
+              ),
+            };
+          } catch (err) {
+            return jsonResponse(
+              { error: err instanceof Error ? err.message : 'Invalid kaggleConfig.' },
+              400,
+              origin,
+              env
+            );
+          }
         }
         if (typeof body.kaggleApiKey === 'string' && body.kaggleApiKey.trim()) {
           state.kaggleApiKeyEnc = await encryptSecret(body.kaggleApiKey.trim(), env);
@@ -1378,46 +1536,145 @@ export default {
         }
       }
 
-      if (url.pathname === '/api/admin/kaggle/start' && request.method === 'POST') {
+      if (url.pathname === '/api/admin/kaggle/cell' && request.method === 'POST') {
         const body = (await request.json().catch(() => ({}))) as {
+          tier?: KaggleTierId;
+          acceleratorTier?: KaggleAcceleratorTier;
           modelId?: string;
           idleTimeoutMinutes?: number;
-          acceleratorTier?: KaggleAcceleratorTier;
+          notebookSlug?: string;
         };
-        const kaggleUser = (env.KAGGLE_USERNAME || '').trim();
-        const kaggleKey = (env.KAGGLE_KEY || '').trim();
         const webhookSecret = (env.KAGGLE_WEBHOOK_SECRET || '').trim();
-
-        if (!kaggleUser || !kaggleKey || !webhookSecret) {
+        const registerToken = (env.KAGGLE_REGISTER_TOKEN || '').trim();
+        if (!registerToken && !webhookSecret) {
           return jsonResponse(
-            { error: 'Kaggle Worker secrets (KAGGLE_USERNAME, KAGGLE_KEY, KAGGLE_WEBHOOK_SECRET) are not configured.' },
+            {
+              error:
+                'Neither KAGGLE_REGISTER_TOKEN nor KAGGLE_WEBHOOK_SECRET is configured on the Worker.',
+            },
             500,
             origin,
             env
           );
         }
 
-        const acceleratorTier: KaggleAcceleratorTier =
-          body.acceleratorTier === 'dual-t4' ? 'dual-t4' : 'single-t4';
-
-        const defaultModel =
-          acceleratorTier === 'dual-t4'
-            ? 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M'
-            : 'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M';
-
-        let safeModelId = defaultModel;
+        let resolved;
         try {
-          if (typeof body.modelId === 'string' && body.modelId.trim()) {
-            safeModelId = sanitizeKaggleModelId(body.modelId);
-          }
+          resolved = resolveKaggleTierConfig({
+            tier: body.tier || 'uncensored_32b',
+            acceleratorTier: body.acceleratorTier || 'dual-t4',
+            modelId: body.modelId,
+            notebookSlug: body.notebookSlug,
+            config: state.kaggleConfig || DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
+          });
         } catch (err) {
           return jsonResponse(
-            { error: err instanceof Error ? err.message : 'Invalid modelId.' },
+            { error: err instanceof Error ? err.message : 'Invalid tier or model configuration.' },
             400,
             origin,
             env
           );
         }
+
+        const idleTimeoutMinutes = Math.max(
+          5,
+          Math.min(
+            115,
+            Number(body.idleTimeoutMinutes) ||
+              state.kaggleConfig?.idleTimeoutMinutes ||
+              15
+          )
+        );
+        const runToken = crypto.randomUUID();
+        const authMode = registerToken ? 'register_token' : 'webhook_secret';
+        const script =
+          resolved.tierId === 'uncensored_32b'
+            ? generateKaggle32bAutoConnectCell({
+                modelId: resolved.modelId,
+                idleTimeoutMinutes,
+                webhookBaseUrl: url.origin,
+                registerToken: registerToken || undefined,
+                webhookSecret: registerToken ? undefined : webhookSecret,
+                runToken,
+                notebookSlug: resolved.notebookSlug,
+              })
+            : generateKaggleGpuScript({
+                modelId: resolved.modelId,
+                idleTimeoutMinutes,
+                webhookBaseUrl: url.origin,
+                registerToken: registerToken || undefined,
+                webhookSecret: registerToken ? undefined : webhookSecret,
+                runToken,
+                gpuTier: resolved.acceleratorTier,
+                tierId: resolved.tierId,
+                notebookSlug: resolved.notebookSlug,
+                requireDualT4: false,
+              });
+
+        return jsonResponse(
+          {
+            ok: true,
+            tier: resolved.tierId,
+            gpuTier: resolved.acceleratorTier,
+            notebookSlug: resolved.notebookSlug,
+            modelId: resolved.modelId,
+            idleTimeoutMinutes,
+            runToken,
+            authMode,
+            script,
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      if (url.pathname === '/api/admin/kaggle/start' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          modelId?: string;
+          idleTimeoutMinutes?: number;
+          acceleratorTier?: KaggleAcceleratorTier;
+          tier?: KaggleTierId;
+          notebookSlug?: string;
+        };
+        const kaggleUser = (env.KAGGLE_USERNAME || '').trim();
+        const kaggleKey = (env.KAGGLE_KEY || '').trim();
+        const webhookSecret = (env.KAGGLE_WEBHOOK_SECRET || '').trim();
+        const registerToken = (env.KAGGLE_REGISTER_TOKEN || '').trim();
+
+        if (!kaggleUser || !kaggleKey || (!webhookSecret && !registerToken)) {
+          return jsonResponse(
+            {
+              error:
+                'Kaggle Worker secrets (KAGGLE_USERNAME, KAGGLE_KEY, KAGGLE_WEBHOOK_SECRET / KAGGLE_REGISTER_TOKEN) are not configured.',
+            },
+            500,
+            origin,
+            env
+          );
+        }
+
+        let resolved;
+        try {
+          resolved = resolveKaggleTierConfig({
+            tier: body.tier,
+            acceleratorTier: body.acceleratorTier,
+            modelId: body.modelId,
+            notebookSlug: body.notebookSlug,
+            config: state.kaggleConfig || DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
+          });
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Invalid model or tier.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        const safeModelId = resolved.modelId;
+        const acceleratorTier = resolved.acceleratorTier;
+        const notebookSlug = resolved.notebookSlug;
 
         // Verify Hugging Face GGUF repo exists (HTTP 200) before pushing to Kaggle
         if (safeModelId.startsWith('hf.co/')) {
@@ -1442,8 +1699,14 @@ export default {
           }
         }
 
-        const idleTimeoutMinutes = Math.max(5, Math.min(115, Number(body.idleTimeoutMinutes) || 15));
-        const kernelSlug = `${kaggleUser}/jimmy-uncensored-gpu`;
+        const idleTimeoutMinutes = Math.max(
+          5,
+          Math.min(
+            115,
+            Number(body.idleTimeoutMinutes) || state.kaggleConfig?.idleTimeoutMinutes || 15
+          )
+        );
+        const kernelSlug = `${kaggleUser}/${notebookSlug}`;
         const runToken = crypto.randomUUID();
         const superseded = [...(kaggleRuntime.supersededRunTokens || [])];
         if (kaggleRuntime.activeRunToken) {
@@ -1455,19 +1718,24 @@ export default {
           modelId: safeModelId,
           idleTimeoutMinutes,
           webhookBaseUrl: url.origin,
-          webhookSecret,
+          webhookSecret: webhookSecret || undefined,
+          registerToken: registerToken || undefined,
           runToken,
           gpuTier: acceleratorTier,
+          tierId: resolved.tierId,
+          notebookSlug,
+          requireDualT4: resolved.tierId === 'uncensored_32b',
         });
 
-        const machineShape = acceleratorTier === 'dual-t4' ? 'GPU_T4_X2' : 'NvidiaTeslaT4';
+        const machineShape = resolved.machineShape;
 
         const now = Date.now();
         const nextRuntime: KaggleRuntimeInfo = {
           state: 'starting',
+          tier: resolved.tierId,
           acceleratorTier,
           gpuTier: acceleratorTier,
-          notebookSlug: 'jimmy-uncensored-gpu',
+          notebookSlug,
           activeModelId: safeModelId,
           tunnelUrl: '',
           idleTimeoutMinutes,
@@ -1475,7 +1743,10 @@ export default {
           lastActivity: now,
           stopRequested: false,
           kernelSlug,
-          stage: 'Queued on Kaggle',
+          stage:
+            resolved.tierId === 'uncensored_32b'
+              ? 'Queued 32B Dual-T4 on Kaggle'
+              : 'Queued on Kaggle',
           kaggleKernelStatus: 'queued',
           activeRunToken: runToken,
           supersededRunTokens: boundedSuperseded,
@@ -1492,7 +1763,7 @@ export default {
           },
           body: JSON.stringify({
             slug: kernelSlug,
-            newTitle: 'jimmy-uncensored-gpu',
+            newTitle: notebookSlug,
             text: script,
             language: 'python',
             kernelType: 'script',
@@ -1546,10 +1817,14 @@ export default {
         ) {
           try {
             const basicAuth = btoa(`${env.KAGGLE_USERNAME.trim()}:${env.KAGGLE_KEY.trim()}`);
+            const pollSlug = normalizeKaggleSlug(
+              current.notebookSlug || current.kernelSlug,
+              state.kaggleConfig?.fast14bSlug || DEFAULT_FAST_14B_SLUG
+            );
             const stRes = await fetch(
               `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(
                 env.KAGGLE_USERNAME.trim()
-              )}&kernelSlug=jimmy-uncensored-gpu`,
+              )}&kernelSlug=${encodeURIComponent(pollSlug)}`,
               { headers: { Authorization: `Basic ${basicAuth}` } }
             );
             if (stRes.ok) {
@@ -1622,6 +1897,9 @@ export default {
         const body = (await request.json().catch(() => ({}))) as {
           tunnelUrl?: string;
           modelId?: string;
+          tier?: KaggleTierId;
+          gpuTier?: KaggleAcceleratorTier;
+          notebookSlug?: string;
         };
         let validatedUrl = '';
         try {
@@ -1673,10 +1951,33 @@ export default {
           discoveredModels.unshift(safeModelId);
         }
 
+        const isDual32b =
+          body.tier === 'uncensored_32b' ||
+          body.gpuTier === 'dual-t4' ||
+          /32b/i.test(safeModelId) ||
+          /32b/i.test(body.notebookSlug || '');
+        const manualTier: KaggleTierId = isDual32b ? 'uncensored_32b' : 'fast_14b';
+        const manualGpuTier: KaggleAcceleratorTier = isDual32b ? 'dual-t4' : 'single-t4';
+        const manualSlug =
+          typeof body.notebookSlug === 'string' && body.notebookSlug.trim()
+            ? normalizeKaggleSlug(
+                body.notebookSlug,
+                isDual32b
+                  ? state.kaggleConfig?.dual32bSlug || DEFAULT_DUAL_32B_SLUG
+                  : state.kaggleConfig?.fast14bSlug || DEFAULT_FAST_14B_SLUG
+              )
+            : isDual32b
+              ? state.kaggleConfig?.dual32bSlug || DEFAULT_DUAL_32B_SLUG
+              : state.kaggleConfig?.fast14bSlug || DEFAULT_FAST_14B_SLUG;
+
         const now = Date.now();
         const updated: KaggleRuntimeInfo = {
           ...kaggleRuntime,
           state: 'online',
+          tier: manualTier,
+          gpuTier: manualGpuTier,
+          acceleratorTier: manualGpuTier,
+          notebookSlug: manualSlug,
           tunnelUrl: validatedUrl,
           activeModelId: safeModelId,
           activeModels: discoveredModels,
@@ -1684,7 +1985,7 @@ export default {
           lastHeartbeat: now,
           lastActivity: now,
           stopRequested: false,
-          stage: 'Online (Manual)',
+          stage: isDual32b ? 'Online (Manual 32B)' : 'Online (Manual)',
           error: undefined,
         };
         await saveKaggleRuntime(env, updated);

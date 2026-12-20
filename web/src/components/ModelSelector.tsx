@@ -14,7 +14,7 @@ const PROVIDER_LABELS: Record<ProviderId, string> = {
   groq: 'Groq (Fast)',
   nvidia: 'NVIDIA NIM',
   grok: 'xAI Grok',
-  kaggle: 'Kaggle Dual-T4 Tunnel',
+  kaggle: 'Kaggle Uncensored GPU',
   openrouter: 'OpenRouter',
   custom: 'Custom Endpoint',
 };

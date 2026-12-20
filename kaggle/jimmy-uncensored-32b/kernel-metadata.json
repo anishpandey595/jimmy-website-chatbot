@@ -1,0 +1,14 @@
+{
+  "id": "anishpandey595/jimmy-uncensored-32b",
+  "title": "jimmy-uncensored-32b",
+  "code_file": "jimmy_32b_server.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "accelerator": "NvidiaTeslaT4",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

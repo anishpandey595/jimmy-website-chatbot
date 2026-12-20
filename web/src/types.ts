@@ -120,10 +120,32 @@ export interface ApprovedUserRule {
 
 export type KaggleGpuState = 'offline' | 'starting' | 'online' | 'stopping';
 export type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
+export type KaggleTierId = 'fast_14b' | 'uncensored_32b';
+
+export interface KaggleNotebookConfig {
+  fast14bSlug: string;
+  dual32bSlug: string;
+  fast14bModelId: string;
+  dual32bModelId: string;
+  idleTimeoutMinutes: number;
+}
+
+export interface KaggleAutoConnectCellResponse {
+  ok: boolean;
+  tier: KaggleTierId;
+  gpuTier: KaggleAcceleratorTier;
+  notebookSlug: string;
+  modelId: string;
+  idleTimeoutMinutes: number;
+  runToken: string;
+  authMode: 'register_token' | 'webhook_secret';
+  script: string;
+}
 
 export interface KaggleGpuStatusResponse {
   state: KaggleGpuState;
   status?: KaggleGpuState;
+  tier?: KaggleTierId;
   acceleratorTier?: KaggleAcceleratorTier;
   gpuTier?: KaggleAcceleratorTier;
   notebookSlug?: string | null;
@@ -190,6 +212,7 @@ export interface WorkerAdminConfigResponse {
   globalSystemPrompt: string;
   kaggleBaseUrl: string;
   kaggleKeyConfigured: boolean;
+  kaggleConfig?: KaggleNotebookConfig;
   providers: {
     gemini: { configured: boolean; last4: string };
     groq: { configured: boolean; last4: string };
