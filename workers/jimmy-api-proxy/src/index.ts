@@ -1,9 +1,14 @@
 import { generateKaggleGpuScript, sanitizeKaggleModelId } from './kaggleScript';
+import { handleAuthRoute } from './auth';
+import { handleTtsRequest } from './tts';
+import { handleGenerateImageRequest } from './media';
 
 export interface Env {
   JIMMY_KV: KVNamespace;
   ADMIN_EMAIL: string;
   GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  SESSION_SECRET?: string;
   ALLOWED_ORIGINS: string;
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
@@ -193,12 +198,38 @@ function securityHeaders(origin: string | null, env: Env): Record<string, string
 
   if (origin && allowed.includes(origin)) {
     headers['Access-Control-Allow-Origin'] = origin;
+    headers['Access-Control-Allow-Credentials'] = 'true';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Byok-Gemini-Key';
     headers['Access-Control-Max-Age'] = '86400';
   }
 
   return headers;
+}
+
+function getClientIp(request: Request): string {
+  return (
+    request.headers.get('CF-Connecting-IP') ||
+    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    'unknown'
+  );
+}
+
+async function checkIpRateLimit(
+  env: Env,
+  bucket: string,
+  request: Request,
+  maxPerMin: number
+): Promise<{ allowed: boolean; remaining: number }> {
+  const ip = getClientIp(request);
+  const minuteKey = Math.floor(Date.now() / 60_000);
+  const kvKey = `rl:${bucket}:${ip}:${minuteKey}`;
+  const current = Number((await env.JIMMY_KV.get(kvKey)) || '0');
+  if (current >= maxPerMin) {
+    return { allowed: false, remaining: 0 };
+  }
+  await env.JIMMY_KV.put(kvKey, String(current + 1), { expirationTtl: 120 });
+  return { allowed: true, remaining: Math.max(0, maxPerMin - current - 1) };
 }
 
 function jsonResponse(data: unknown, status: number, origin: string | null, env: Env): Response {
@@ -718,14 +749,75 @@ export default {
       );
     }
 
-    // Stateless pass-through CORS proxy for BYOK NVIDIA NIM requests (no key logging or storage)
+    // Permanent OAuth 2.0 HttpOnly refresh-token cookie routes (/auth/*)
+    if (url.pathname.startsWith('/auth/')) {
+      const authRes = await handleAuthRoute(
+        request,
+        url,
+        origin,
+        env,
+        getAllowedOrigins(env),
+        securityHeaders(origin, env)
+      );
+      if (authRes) return authRes;
+    }
+
+    // Natural Neural TTS endpoint (Gemini TTS v1beta -> Groq Orpheus -> Browser fallback)
+    if (url.pathname === '/api/tts' && request.method === 'POST') {
+      if (!origin || !getAllowedOrigins(env).includes(origin)) {
+        return jsonResponse({ error: 'Strict Origin allowlist required for /api/tts.' }, 403, origin, env);
+      }
+      const rl = await checkIpRateLimit(env, 'tts', request, 25);
+      if (!rl.allowed) {
+        return jsonResponse({ fallbackToBrowser: true, reason: 'TTS rate limit reached (25 req/min).' }, 429, origin, env);
+      }
+      const state = await loadAdminState(env);
+      const [geminiKey, groqKey] = await Promise.all([
+        resolveProviderKey('gemini', state, env),
+        resolveProviderKey('groq', state, env),
+      ]);
+      return handleTtsRequest(request, geminiKey, groqKey, securityHeaders(origin, env));
+    }
+
+    // Resilient Image Generation endpoint (NVIDIA NIM FLUX/SD3 -> Pollinations Classic fallback)
+    if (url.pathname === '/api/generate-image' && request.method === 'POST') {
+      if (!origin || !getAllowedOrigins(env).includes(origin)) {
+        return jsonResponse({ error: 'Strict Origin allowlist required for /api/generate-image.' }, 403, origin, env);
+      }
+      const rl = await checkIpRateLimit(env, 'gen-img', request, 15);
+      if (!rl.allowed) {
+        return jsonResponse({ error: 'Image generation rate limit reached (15 req/min).' }, 429, origin, env);
+      }
+      const state = await loadAdminState(env);
+      const nvidiaKey = await resolveProviderKey('nvidia', state, env);
+      return handleGenerateImageRequest(request, nvidiaKey, securityHeaders(origin, env));
+    }
+
+    // Hardened stateless CORS proxy for BYOK NVIDIA NIM requests (strict Origin + nvapi- key + KV IP rate limit)
     if (url.pathname === '/proxy/nvidia' || url.pathname.startsWith('/proxy/nvidia/')) {
       if (request.method !== 'POST' && request.method !== 'GET') {
         return jsonResponse({ error: 'Method not allowed.' }, 405, origin, env);
       }
-      const authHeader = request.headers.get('Authorization')?.trim();
-      if (!authHeader) {
-        return jsonResponse({ error: 'Missing Authorization header.' }, 401, origin, env);
+      if (!origin || !getAllowedOrigins(env).includes(origin)) {
+        return jsonResponse({ error: 'Strict Origin allowlist required for /proxy/nvidia.' }, 403, origin, env);
+      }
+      const authHeader = request.headers.get('Authorization')?.trim() || '';
+      if (!authHeader.startsWith('Bearer nvapi-') || authHeader.length < 20) {
+        return jsonResponse(
+          { error: 'Valid client Authorization: Bearer nvapi-... header is required.' },
+          401,
+          origin,
+          env
+        );
+      }
+      const rl = await checkIpRateLimit(env, 'nvidia-proxy', request, 30);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: 'NVIDIA proxy rate limit exceeded (30 req/min per IP).' },
+          429,
+          origin,
+          env
+        );
       }
 
       const subPath = url.pathname.slice('/proxy/nvidia'.length) || '/chat/completions';

@@ -6,6 +6,37 @@ export type CapabilityBadge = 'Vision' | 'Reasoning' | 'Fast' | 'Audio' | 'PDF' 
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
+export type ArtifactType = 'image' | 'pdf' | 'audio';
+export type ImageAspectRatio = '1:1' | '16:9' | '9:16';
+export type ComposerToolMode = 'chat' | 'image' | 'pdf' | 'audio';
+
+export type AuthSyncStatus =
+  | 'initializing'
+  | 'unauthenticated'
+  | 'guest'
+  | 'authenticated_syncing'
+  | 'authenticated_synced'
+  | 'reauth_required'
+  | 'sync_error';
+
+export interface MessageArtifact {
+  id: string;
+  type: ArtifactType;
+  title: string;
+  prompt?: string;
+  url?: string;
+  blobKey?: string;
+  mimeType?: string;
+  provider?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: ImageAspectRatio;
+  voiceId?: string;
+  voiceLabel?: string;
+  markdownSource?: string;
+  createdAt: number;
+}
+
 export interface Attachment {
   id: string;
   name: string;
@@ -21,6 +52,7 @@ export interface Message {
   content: string;
   reasoning?: string;
   attachments?: Attachment[];
+  artifacts?: MessageArtifact[];
   createdAt: number;
   isError?: boolean;
   modelId?: string;

@@ -2,16 +2,20 @@ import {
   Cloud,
   Code2,
   Compass,
+  FileSearch,
   FileText,
   Image as ImageIcon,
   Lightbulb,
-  Mic,
   PenLine,
+  Volume2,
 } from 'lucide-react';
+import type { ComposerToolMode, UserProfile } from '../types';
 import { JimmyLogo } from './JimmyLogo';
 
 interface WelcomeScreenProps {
+  profile?: UserProfile;
   onSelectPrompt: (prompt: string) => void;
+  onSelectTool?: (mode: ComposerToolMode) => void;
   showDriveLoginCard?: boolean;
   isSigningIn?: boolean;
   onSignInGoogle?: () => void;
@@ -46,29 +50,86 @@ const STARTER_CARDS = [
 ];
 
 export function WelcomeScreen({
+  profile,
   onSelectPrompt,
+  onSelectTool,
   showDriveLoginCard = false,
   isSigningIn = false,
   onSignInGoogle,
   onDismissDriveLogin,
 }: WelcomeScreenProps) {
+  const firstName =
+    profile?.mode === 'google' && profile.name
+      ? profile.name.trim().split(/\s+/)[0]
+      : null;
+
   return (
     <div className="flex flex-1 flex-col items-center justify-center px-4 py-8 sm:px-6">
       <div className="w-full max-w-3xl">
         <div className="mb-8 sm:mb-10">
           <div className="mb-4 inline-flex items-center gap-2.5 rounded-full border border-[#E3E3E3] bg-[#F0F4F9] px-3.5 py-1.5 text-xs font-medium text-[#444746] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#C4C7C5]">
             <JimmyLogo size={16} />
-            <span>Jimmy AI • Privacy-First &amp; Multimodal</span>
+            <span>AskJimmy • Privacy-First &amp; Multimodal</span>
           </div>
           <h1 className="text-4xl font-semibold tracking-tight sm:text-5xl">
-            <span className="jimmy-gradient-text">Hello, I&apos;m Jimmy</span>
+            <span className="jimmy-gradient-text">
+              {firstName ? `Hello, ${firstName}` : "Hello, I'm Jimmy"}
+            </span>
           </h1>
           <p className="mt-2 text-xl font-normal text-[#5F6368] dark:text-[#8E918F] sm:text-2xl">
-            How can I help you today?
+            How can I help you create today?
           </p>
         </div>
 
-        {/* Login-First Google Drive Sync Card */}
+        {/* Quick-Action Creation Chips */}
+        <div className="mb-6 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onSelectTool?.('image')}
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-white px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] transition-colors hover:bg-[#E8F0FE] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#E3E3E3] dark:hover:bg-[#282A2C]"
+          >
+            <ImageIcon className="h-3.5 w-3.5 text-blue-500 dark:text-[#A8C7FA]" />
+            <span>Create Image</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTool?.('pdf')}
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-white px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] transition-colors hover:bg-rose-500/10 dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#E3E3E3]"
+          >
+            <FileText className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />
+            <span>Create PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTool?.('audio')}
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-white px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] transition-colors hover:bg-emerald-500/10 dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#E3E3E3]"
+          >
+            <Volume2 className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
+            <span>Create Audio</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onSelectPrompt('Analyze the file I attach and summarize key findings, metrics, and action items.')
+            }
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-white px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] transition-colors hover:bg-amber-500/10 dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#E3E3E3]"
+          >
+            <FileSearch className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300" />
+            <span>Analyze File</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onSelectPrompt('Write clean, production-ready TypeScript code with unit tests for: ')
+            }
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-white px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] transition-colors hover:bg-purple-500/10 dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#E3E3E3]"
+          >
+            <Code2 className="h-3.5 w-3.5 text-purple-500 dark:text-[#C58AF9]" />
+            <span>Write Code</span>
+          </button>
+        </div>
+
+        {/* Optional Google Drive Sync Banner (Guest Mode) */}
         {showDriveLoginCard && onSignInGoogle && (
           <div className="mb-6 flex flex-col justify-between gap-3 rounded-2xl border border-[#0B57D0]/25 bg-[#E8F0FE]/70 p-4 dark:border-[#A8C7FA]/25 dark:bg-[#1E1F20] sm:flex-row sm:items-center">
             <div className="flex items-start gap-3">
@@ -92,7 +153,7 @@ export function WelcomeScreen({
                   onClick={onDismissDriveLogin}
                   className="rounded-full px-3 py-1.5 text-xs font-medium text-[#5F6368] hover:bg-black/5 dark:text-[#9AA0A6] dark:hover:bg-white/5"
                 >
-                  Continue as Guest
+                  Dismiss
                 </button>
               )}
               <button
@@ -131,22 +192,6 @@ export function WelcomeScreen({
               </button>
             );
           })}
-        </div>
-
-        {/* Multimodal upload hints */}
-        <div className="mt-6 flex flex-wrap items-center gap-3 text-xs text-[#5F6368] dark:text-[#9AA0A6]">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] px-3 py-1 dark:border-[#3C4043]">
-            <ImageIcon className="h-3.5 w-3.5 text-blue-500 dark:text-[#A8C7FA]" />
-            Drop or paste images
-          </span>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] px-3 py-1 dark:border-[#3C4043]">
-            <FileText className="h-3.5 w-3.5 text-rose-500 dark:text-rose-300" />
-            Attach PDFs &amp; code
-          </span>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] px-3 py-1 dark:border-[#3C4043]">
-            <Mic className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-300" />
-            Voice dictation &amp; audio
-          </span>
         </div>
       </div>
     </div>

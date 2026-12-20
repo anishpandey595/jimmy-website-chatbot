@@ -7,15 +7,33 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from 'react';
-import { ArrowUp, FileAudio, FileText, Mic, MicOff, Plus, Square, X } from 'lucide-react';
+import {
+  ArrowUp,
+  FileAudio,
+  FileText,
+  Image as ImageIcon,
+  Mic,
+  MicOff,
+  Plus,
+  Square,
+  Volume2,
+  X,
+} from 'lucide-react';
 import { processFileAttachment } from '../services/files';
-import type { Attachment } from '../types';
+import type { Attachment, ComposerToolMode, ImageAspectRatio } from '../types';
 
 interface ComposerProps {
-  onSend: (text: string, attachments: Attachment[]) => void;
+  onSend: (
+    text: string,
+    attachments: Attachment[],
+    toolMode?: ComposerToolMode,
+    aspectRatio?: ImageAspectRatio
+  ) => void;
   onStop: () => void;
   isGenerating: boolean;
   sendOnEnter: boolean;
+  toolMode?: ComposerToolMode;
+  onChangeToolMode?: (mode: ComposerToolMode) => void;
 }
 
 interface SpeechRecognitionInstance {
@@ -29,11 +47,26 @@ interface SpeechRecognitionInstance {
   stop: () => void;
 }
 
-export function Composer({ onSend, onStop, isGenerating, sendOnEnter }: ComposerProps) {
+export function Composer({
+  onSend,
+  onStop,
+  isGenerating,
+  sendOnEnter,
+  toolMode: externalToolMode,
+  onChangeToolMode,
+}: ComposerProps) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isListening, setIsListening] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [internalToolMode, setInternalToolMode] = useState<ComposerToolMode>('chat');
+  const [aspectRatio, setAspectRatio] = useState<ImageAspectRatio>('1:1');
+
+  const activeToolMode = externalToolMode ?? internalToolMode;
+  const setToolMode = (next: ComposerToolMode) => {
+    setInternalToolMode(next);
+    onChangeToolMode?.(next);
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -72,9 +105,12 @@ export function Composer({ onSend, onStop, isGenerating, sendOnEnter }: Composer
     if (isGenerating) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
-    onSend(trimmed, attachments);
+    onSend(trimmed, attachments, activeToolMode, aspectRatio);
     setText('');
     setAttachments([]);
+    if (activeToolMode !== 'chat') {
+      setToolMode('chat');
+    }
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
@@ -227,7 +263,15 @@ export function Composer({ onSend, onStop, isGenerating, sendOnEnter }: Composer
             onChange={(e) => setText(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder="Ask Jimmy anything, or drop files..."
+            placeholder={
+              activeToolMode === 'image'
+                ? 'Describe the image to generate...'
+                : activeToolMode === 'pdf'
+                  ? 'Describe the PDF report or document to create...'
+                  : activeToolMode === 'audio'
+                    ? 'Enter text or topic to generate downloadable audio...'
+                    : 'Ask Jimmy anything, or drop files...'
+            }
             rows={1}
             className="jimmy-scroll max-h-[180px] min-h-[40px] flex-1 resize-none bg-transparent py-2 text-[16px] leading-6 text-[#1F1F1F] placeholder-[#5F6368] outline-none dark:text-[#E3E3E3] dark:placeholder-[#9AA0A6]"
           />
@@ -274,6 +318,67 @@ export function Composer({ onSend, onStop, isGenerating, sendOnEnter }: Composer
               <ArrowUp className="h-5 w-5" />
             </button>
           )}
+        </div>
+
+        {/* Creation Tool Chips */}
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-[#E3E3E3]/70 pt-1.5 dark:border-[#3C4043]/70">
+          <button
+            type="button"
+            onClick={() => setToolMode(activeToolMode === 'image' ? 'chat' : 'image')}
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              activeToolMode === 'image'
+                ? 'bg-[#0B57D0] text-white dark:bg-[#A8C7FA] dark:text-[#062E6F]'
+                : 'text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10'
+            }`}
+          >
+            <ImageIcon className="h-3.5 w-3.5" />
+            <span>Create Image</span>
+          </button>
+
+          {activeToolMode === 'image' && (
+            <div className="inline-flex items-center gap-0.5 rounded-full border border-[#E3E3E3] bg-white p-0.5 dark:border-[#3C4043] dark:bg-[#131314]">
+              {(['1:1', '16:9', '9:16'] as const).map((ratio) => (
+                <button
+                  key={ratio}
+                  type="button"
+                  onClick={() => setAspectRatio(ratio)}
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    aspectRatio === ratio
+                      ? 'bg-[#E8F0FE] text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]'
+                      : 'text-[#5F6368] hover:text-[#1F1F1F] dark:text-[#9AA0A6] dark:hover:text-[#E3E3E3]'
+                  }`}
+                >
+                  {ratio}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setToolMode(activeToolMode === 'pdf' ? 'chat' : 'pdf')}
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              activeToolMode === 'pdf'
+                ? 'bg-rose-600 text-white dark:bg-rose-400 dark:text-[#1F1F1F]'
+                : 'text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" />
+            <span>Create PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setToolMode(activeToolMode === 'audio' ? 'chat' : 'audio')}
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              activeToolMode === 'audio'
+                ? 'bg-emerald-600 text-white dark:bg-emerald-400 dark:text-[#1F1F1F]'
+                : 'text-[#444746] hover:bg-black/5 dark:text-[#C4C7C5] dark:hover:bg-white/10'
+            }`}
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            <span>Create Audio</span>
+          </button>
         </div>
       </div>
 

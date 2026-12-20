@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -9,16 +9,22 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Download,
+  ExternalLink,
   FileAudio,
+  FileDown,
   FileText,
   Pencil,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import type { Message } from '../types';
+import { loadMediaBlob } from '../services/db';
+import { downloadPdfFromMarkdown } from '../services/pdfExport';
+import type { Message, MessageArtifact } from '../types';
 import { JimmyLogo } from './JimmyLogo';
 
 interface ChatMessageProps {
@@ -29,6 +35,8 @@ interface ChatMessageProps {
   onRegenerate?: () => void;
   onEditUserMessage?: (messageId: string, newContent: string) => void;
   onToggleSpeak?: (messageId: string, text: string) => void;
+  onOpenArtifact?: (artifact: MessageArtifact) => void;
+  onRegenerateImage?: (artifact: MessageArtifact) => void;
 }
 
 function extractText(node: ReactNode): string {
@@ -77,6 +85,191 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   );
 }
 
+function ArtifactCard({
+  artifact,
+  onOpenArtifact,
+  onRegenerateImage,
+}: {
+  artifact: MessageArtifact;
+  onOpenArtifact?: (artifact: MessageArtifact) => void;
+  onRegenerateImage?: (artifact: MessageArtifact) => void;
+}) {
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(artifact.url || null);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [audioRate, setAudioRate] = useState(1);
+
+  useEffect(() => {
+    let active = true;
+    if (artifact.url) {
+      setResolvedUrl(artifact.url);
+      return;
+    }
+    if (artifact.blobKey) {
+      void loadMediaBlob(artifact.blobKey).then((rec) => {
+        if (active && rec?.dataUrl) setResolvedUrl(rec.dataUrl);
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [artifact.url, artifact.blobKey]);
+
+  if (artifact.type === 'image') {
+    return (
+      <div className="my-3 overflow-hidden rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] dark:border-[#3C4043] dark:bg-[#1E1F20]">
+        <div className="relative bg-black/5 dark:bg-black/30">
+          {!imgLoaded && resolvedUrl && (
+            <div className="h-64 w-full animate-pulse bg-[#E8F0FE]/60 dark:bg-[#282A2C]" />
+          )}
+          {resolvedUrl ? (
+            <img
+              src={resolvedUrl}
+              alt={artifact.title}
+              onLoad={() => setImgLoaded(true)}
+              onClick={() => onOpenArtifact?.(artifact)}
+              className={`max-h-[420px] w-full cursor-zoom-in object-contain ${imgLoaded ? 'block' : 'hidden'}`}
+            />
+          ) : (
+            <div className="flex h-40 items-center justify-center text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+              Image available on device where generated
+            </div>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
+          <span className="truncate text-[#5F6368] dark:text-[#9AA0A6]">
+            {artifact.width || 768}×{artifact.height || 768} • {artifact.provider || 'AI Image'}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {onOpenArtifact && (
+              <button
+                type="button"
+                onClick={() => onOpenArtifact(artifact)}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Preview</span>
+              </button>
+            )}
+            {onRegenerateImage && (
+              <button
+                type="button"
+                onClick={() => onRegenerateImage(artifact)}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Regenerate</span>
+              </button>
+            )}
+            {resolvedUrl && (
+              <a
+                href={resolvedUrl}
+                download={`${artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'image'}.jpg`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full bg-[#0B57D0] px-2.5 py-1 text-white hover:bg-[#0842A0] dark:bg-[#A8C7FA] dark:text-[#062E6F]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Download</span>
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (artifact.type === 'pdf') {
+    return (
+      <div className="my-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-3.5 dark:border-[#3C4043] dark:bg-[#1E1F20]">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
+            <FileText className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-sm font-medium text-[#1F1F1F] dark:text-[#E3E3E3]">
+              {artifact.title}
+            </div>
+            <div className="text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
+              Styled A4 PDF Document
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {onOpenArtifact && (
+            <button
+              type="button"
+              onClick={() => onOpenArtifact(artifact)}
+              className="inline-flex items-center gap-1 rounded-full border border-[#E3E3E3] px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-[#3C4043] dark:hover:bg-white/10"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>Preview</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void downloadPdfFromMarkdown(artifact.title, artifact.markdownSource || '')}
+            className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Download .pdf</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Audio artifact
+  return (
+    <div className="my-3 space-y-2.5 rounded-2xl border border-[#E3E3E3] bg-[#F8FAFD] p-3.5 dark:border-[#3C4043] dark:bg-[#1E1F20]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <FileAudio className="h-4 w-4 text-emerald-500" />
+          <span className="text-xs font-medium text-[#1F1F1F] dark:text-[#E3E3E3]">
+            {artifact.voiceLabel || 'Generated Audio'}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <select
+            value={audioRate}
+            onChange={(e) => setAudioRate(Number(e.target.value))}
+            aria-label="Audio playback speed"
+            className="rounded-full border border-[#E3E3E3] bg-white px-2 py-0.5 text-[11px] dark:border-[#3C4043] dark:bg-[#131314]"
+          >
+            <option value={0.75}>0.75x</option>
+            <option value={1}>1x</option>
+            <option value={1.25}>1.25x</option>
+            <option value={1.5}>1.5x</option>
+          </select>
+          {resolvedUrl && (
+            <a
+              href={resolvedUrl}
+              download={`${artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'audio'}.wav`}
+              className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+            >
+              <Download className="h-3 w-3" />
+              <span>.wav</span>
+            </a>
+          )}
+        </div>
+      </div>
+      {resolvedUrl ? (
+        <audio
+          controls
+          src={resolvedUrl}
+          ref={(el) => {
+            if (el) el.playbackRate = audioRate;
+          }}
+          className="h-9 w-full"
+        />
+      ) : (
+        <p className="text-xs text-[#5F6368] dark:text-[#9AA0A6]">
+          Audio blob stored locally on original device.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function ChatMessage({
   message,
   isStreaming = false,
@@ -85,10 +278,24 @@ export function ChatMessage({
   onRegenerate,
   onEditUserMessage,
   onToggleSpeak,
+  onOpenArtifact,
+  onRegenerateImage,
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(message.content);
+
+  const handleExportPdf = async () => {
+    if (!message.content.trim() || exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const firstLine = message.content.split('\n')[0]?.replace(/^#+\s*/, '').slice(0, 60) || 'AskJimmy Response';
+      await downloadPdfFromMarkdown(firstLine, message.content);
+    } finally {
+      setExportingPdf(false);
+    }
+  };
 
   const handleCopyMessage = async () => {
     try {
@@ -257,6 +464,19 @@ export function ChatMessage({
                 )}
               </span>
             )}
+
+            {message.artifacts && message.artifacts.length > 0 && (
+              <div className="mt-2 space-y-2">
+                {message.artifacts.map((art) => (
+                  <ArtifactCard
+                    key={art.id}
+                    artifact={art}
+                    onOpenArtifact={onOpenArtifact}
+                    onRegenerateImage={onRegenerateImage}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -272,7 +492,18 @@ export function ChatMessage({
               <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
 
-            {onToggleSpeak && typeof window !== 'undefined' && 'speechSynthesis' in window && (
+            <button
+              type="button"
+              onClick={() => void handleExportPdf()}
+              disabled={exportingPdf}
+              title="Export response as styled PDF"
+              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors hover:bg-black/5 hover:text-[#1F1F1F] disabled:opacity-50 dark:hover:bg-white/10 dark:hover:text-[#E3E3E3]"
+            >
+              <FileDown className="h-3.5 w-3.5" />
+              <span>{exportingPdf ? 'Exporting...' : 'Export PDF'}</span>
+            </button>
+
+            {onToggleSpeak && (
               <button
                 type="button"
                 onClick={() => onToggleSpeak(message.id, message.content)}

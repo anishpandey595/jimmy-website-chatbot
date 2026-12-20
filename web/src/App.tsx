@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   Cloud,
   Cpu,
   KeyRound,
+  Loader2,
   Menu,
   Moon,
   PanelLeftOpen,
@@ -14,23 +16,49 @@ import {
 } from 'lucide-react';
 import { AccountMenu } from './components/AccountMenu';
 import { AdminPanelModal } from './components/AdminPanelModal';
-import { ByokSettingsModal } from './components/ByokSettingsModal';
+import { ArtifactDrawer } from './components/ArtifactDrawer';
 import { ChatMessage } from './components/ChatMessage';
 import { Composer } from './components/Composer';
 import { JimmyLogo } from './components/JimmyLogo';
+import { LoginGate } from './components/LoginGate';
 import { ModelSelector } from './components/ModelSelector';
+import {
+  ProfileSettingsModal,
+  type ProfileSettingsTab,
+} from './components/ProfileSettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { UsageBar } from './components/UsageBar';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { useAppState } from './hooks/useAppState';
 import { useTheme } from './hooks/useTheme';
 import { streamChatResponse } from './services/ai';
+import { getAuthSyncBadge, shouldShowLoginGate } from './services/authSyncState';
+import { saveMediaBlob } from './services/db';
+import {
+  detectCreationIntent,
+  generateImageArtifact,
+} from './services/multimodal';
+import {
+  blobToDataUrl,
+  fetchCloudTtsWav,
+  getVoiceById,
+  loadTtsSettings,
+  sanitizeForSpeech,
+  saveTtsSettings,
+  speakMessage,
+  stopAllSpeech,
+  type TtsEngineKind,
+  type TtsSettings,
+} from './services/tts';
 import { fetchKaggleStatus, fetchUsage, stopKaggleGpu } from './services/workerApi';
 import {
   GOOGLE_CLIENT_ID,
   type Attachment,
+  type ComposerToolMode,
+  type ImageAspectRatio,
   type KaggleGpuStatusResponse,
   type Message,
+  type MessageArtifact,
   type ProviderUsageSnapshot,
 } from './types';
 
@@ -42,13 +70,14 @@ export function App() {
     activeChatId,
     setActiveChatId,
     googleToken,
-    sessionExpired,
     workerUser,
     availableModels,
     byokSettings,
     setByokSettings,
     userProfile,
     syncStatus,
+    authSyncStatus,
+    serverAuthEnabled,
     syncError,
     lastSyncedAt,
     startNewChat,
@@ -64,10 +93,13 @@ export function App() {
     renameFolder,
     toggleFolderCollapsed,
     deleteFolder,
+    handleContinueAsGuest,
     handleSignInGoogle,
     handleSignOut,
     handleSyncToDrive,
     handleRestoreFromDrive,
+    exportLocalBackupPayload,
+    importLocalBackupPayload,
     refreshWorkerUser,
     generateId,
   } = useAppState();
@@ -79,13 +111,18 @@ export function App() {
 
   const [sidebarDesktopOpen, setSidebarDesktopOpen] = useState(true);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
-  const [byokOpen, setByokOpen] = useState(false);
+  const [profileHubOpen, setProfileHubOpen] = useState(false);
+  const [profileHubTab, setProfileHubTab] = useState<ProfileSettingsTab>('profile');
   const [driveCardDismissed, setDriveCardDismissed] = useState(false);
+  const [composerToolMode, setComposerToolMode] = useState<ComposerToolMode>('chat');
+  const [activeArtifact, setActiveArtifact] = useState<MessageArtifact | null>(null);
   const [adminOpen, setAdminOpen] = useState(() => {
     if (typeof window === 'undefined') return false;
     return window.location.pathname === '/admin' || window.location.hash === '#/admin';
   });
 
+  const [ttsSettings, setTtsSettings] = useState<TtsSettings>(() => loadTtsSettings());
+  const [activeTtsEngine, setActiveTtsEngine] = useState<TtsEngineKind>('cloud-neural');
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
@@ -103,6 +140,16 @@ export function App() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
 
+  const openProfileHub = useCallback((tab: ProfileSettingsTab = 'profile') => {
+    setProfileHubTab(tab);
+    setProfileHubOpen(true);
+  }, []);
+
+  const handleUpdateTtsSettings = useCallback((next: TtsSettings) => {
+    setTtsSettings(next);
+    saveTtsSettings(next);
+  }, []);
+
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -111,15 +158,35 @@ export function App() {
         setAdminOpen(true);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSidebarDesktopOpen(true);
+        setSidebarMobileOpen(true);
+        setTimeout(() => {
+          const searchInput = document.querySelector<HTMLInputElement>(
+            'input[placeholder*="Search"]'
+          );
+          searchInput?.focus();
+        }, 50);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        stopAllSpeech();
+        setSpeakingMsgId(null);
+        startNewChat(null);
+      }
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [startNewChat]);
 
   const activeModel =
     availableModels.find((m) => m.id === byokSettings.selectedModelId) ||
@@ -205,50 +272,57 @@ export function App() {
   }, [activeChat?.messages.length, streamingMsgId, scrollToBottom]);
 
   const stopSpeaking = useCallback(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    stopAllSpeech();
     setSpeakingMsgId(null);
   }, []);
 
   const speakText = useCallback(
     (msgId: string, text: string) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
       if (speakingMsgId === msgId) {
         stopSpeaking();
         return;
       }
-      window.speechSynthesis.cancel();
-      const plain = text
-        .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
-        .replace(/[#*_`>~$-]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (!plain) return;
-      const utterance = new SpeechSynthesisUtterance(plain);
-      utterance.onend = () => setSpeakingMsgId(null);
-      utterance.onerror = () => setSpeakingMsgId(null);
       setSpeakingMsgId(msgId);
-      window.speechSynthesis.speak(utterance);
+      void speakMessage(
+        text,
+        ttsSettings,
+        {
+          onEngine: (eng) => setActiveTtsEngine(eng),
+          onEnd: () => setSpeakingMsgId((curr) => (curr === msgId ? null : curr)),
+        },
+        byokSettings.keys.gemini
+      );
     },
-    [speakingMsgId, stopSpeaking]
+    [speakingMsgId, stopSpeaking, ttsSettings, byokSettings.keys.gemini]
   );
 
   const runAssistantStream = useCallback(
-    async (chatId: string, history: Message[], assistantMsgId: string) => {
+    async (
+      chatId: string,
+      history: Message[],
+      assistantMsgId: string,
+      options?: { pdfTitle?: string; systemSuffix?: string }
+    ) => {
       if (!activeModel) return;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       setStreamingMsgId(assistantMsgId);
       setStreamingStatus(
-        activeModel.provider === 'kaggle' ? 'Warming up GPU VRAM (~10-15s)...' : null
+        options?.pdfTitle
+          ? 'Drafting structured PDF document...'
+          : activeModel.provider === 'kaggle'
+            ? 'Warming up GPU VRAM (~10-15s)...'
+            : null
       );
       autoScrollRef.current = true;
 
-      const sysPrompt =
+      const baseSysPrompt =
         workerUser?.globalSystemPrompt ||
         'You are Jimmy, a helpful, accurate, and concise AI assistant.';
+      const sysPrompt = options?.systemSuffix
+        ? `${baseSysPrompt}\n\n${options.systemSuffix}`
+        : baseSysPrompt;
 
       await streamChatResponse(
         activeModel,
@@ -272,11 +346,26 @@ export function App() {
           },
           onDone: (fullText, reasoning, meta) => {
             setStreamingStatus(null);
+            let pdfArtifact: MessageArtifact | undefined;
+            if (options?.pdfTitle && fullText.trim()) {
+              pdfArtifact = {
+                id: `pdf-${generateId()}`,
+                type: 'pdf',
+                title: options.pdfTitle,
+                markdownSource: fullText,
+                mimeType: 'application/pdf',
+                createdAt: Date.now(),
+              };
+            }
             updateMessage(chatId, assistantMsgId, (m) => ({
               ...m,
               content: fullText,
               reasoning,
+              ...(pdfArtifact ? { artifacts: [...(m.artifacts || []), pdfArtifact] } : {}),
             }));
+            if (pdfArtifact) {
+              setActiveArtifact(pdfArtifact);
+            }
             if (meta?.rateLimits) {
               setUsageByProvider((prev) => ({
                 ...prev,
@@ -287,7 +376,7 @@ export function App() {
               setLastTurnTokens(meta.usage.totalTokens);
             }
             setStreamingMsgId(null);
-            if (byokSettings.autoSpeak && fullText) {
+            if ((ttsSettings.autoRead || byokSettings.autoSpeak) && fullText) {
               speakText(assistantMsgId, fullText);
             }
           },
@@ -306,17 +395,115 @@ export function App() {
     [
       activeModel,
       byokSettings,
+      generateId,
       googleToken,
       scrollToBottom,
       speakText,
+      ttsSettings.autoRead,
       updateMessage,
       workerUser?.globalSystemPrompt,
     ]
   );
 
+  const runImageGeneration = useCallback(
+    async (
+      chatId: string,
+      assistantMsgId: string,
+      prompt: string,
+      aspectRatio: ImageAspectRatio
+    ) => {
+      setStreamingMsgId(assistantMsgId);
+      setStreamingStatus('Generating image...');
+      try {
+        const artifact = await generateImageArtifact(
+          prompt,
+          aspectRatio,
+          byokSettings.keys.nvidia
+        );
+        updateMessage(chatId, assistantMsgId, (m) => ({
+          ...m,
+          content: `Generated image for: **${prompt}**`,
+          artifacts: [artifact],
+        }));
+        setActiveArtifact(artifact);
+      } catch (err) {
+        updateMessage(chatId, assistantMsgId, (m) => ({
+          ...m,
+          content: err instanceof Error ? err.message : 'Image generation failed.',
+          isError: true,
+        }));
+      } finally {
+        setStreamingStatus(null);
+        setStreamingMsgId(null);
+      }
+    },
+    [byokSettings.keys.nvidia, updateMessage]
+  );
+
+  const runAudioGeneration = useCallback(
+    async (chatId: string, assistantMsgId: string, prompt: string) => {
+      setStreamingMsgId(assistantMsgId);
+      setStreamingStatus('Synthesizing natural audio...');
+      try {
+        const cleanText = sanitizeForSpeech(prompt);
+        const voice = getVoiceById(ttsSettings.voiceId);
+        const cloud = await fetchCloudTtsWav(cleanText, ttsSettings, byokSettings.keys.gemini);
+        if (cloud) {
+          setActiveTtsEngine('cloud-neural');
+          const dataUrl = await blobToDataUrl(cloud.blob);
+          const id = `aud-${generateId()}`;
+          await saveMediaBlob(id, dataUrl, 'audio/wav');
+          const artifact: MessageArtifact = {
+            id,
+            type: 'audio',
+            title: cleanText.slice(0, 54) || 'Generated Audio',
+            prompt: cleanText,
+            url: dataUrl,
+            blobKey: id,
+            mimeType: 'audio/wav',
+            provider: cloud.provider,
+            voiceId: voice.id,
+            voiceLabel: `${voice.label} (${voice.subtitle})`,
+            createdAt: Date.now(),
+          };
+          updateMessage(chatId, assistantMsgId, (m) => ({
+            ...m,
+            content: `Generated downloadable audio (${voice.label}):`,
+            artifacts: [artifact],
+          }));
+          setActiveArtifact(artifact);
+        } else {
+          setActiveTtsEngine('browser-natural');
+          updateMessage(chatId, assistantMsgId, (m) => ({
+            ...m,
+            content: `Cloud audio synthesis is currently busy. Playing via your browser's natural voice instead:\n\n> ${cleanText}`,
+          }));
+          speakText(assistantMsgId, cleanText);
+        }
+      } catch (err) {
+        updateMessage(chatId, assistantMsgId, (m) => ({
+          ...m,
+          content: err instanceof Error ? err.message : 'Audio generation failed.',
+          isError: true,
+        }));
+      } finally {
+        setStreamingStatus(null);
+        setStreamingMsgId(null);
+      }
+    },
+    [byokSettings.keys.gemini, generateId, speakText, ttsSettings, updateMessage]
+  );
+
   const handleSend = useCallback(
-    (text: string, attachments: Attachment[]) => {
+    (
+      text: string,
+      attachments: Attachment[],
+      toolMode: ComposerToolMode = 'chat',
+      aspectRatio: ImageAspectRatio = '1:1'
+    ) => {
       stopSpeaking();
+      const intent = detectCreationIntent(text, toolMode);
+
       const userMsg: Message = {
         id: generateId(),
         role: 'user',
@@ -335,7 +522,27 @@ export function App() {
       const targetChatId = ensureChatAndAddMessage(userMsg, activeChatId);
       ensureChatAndAddMessage(assistantMsg, targetChatId);
 
+      if (intent.mode === 'image') {
+        void runImageGeneration(targetChatId, assistantMsg.id, intent.cleanedPrompt, aspectRatio);
+        return;
+      }
+
+      if (intent.mode === 'audio') {
+        void runAudioGeneration(targetChatId, assistantMsg.id, intent.cleanedPrompt);
+        return;
+      }
+
       const currentHistory = activeChat ? [...activeChat.messages, userMsg] : [userMsg];
+      if (intent.mode === 'pdf') {
+        const pdfTitle = intent.cleanedPrompt.slice(0, 64) || 'AskJimmy Report';
+        void runAssistantStream(targetChatId, currentHistory, assistantMsg.id, {
+          pdfTitle,
+          systemSuffix:
+            'Format this response as a well-structured, clean Markdown document with clear headings, bullet points, and tables where helpful so it exports beautifully as a styled A4 PDF.',
+        });
+        return;
+      }
+
       void runAssistantStream(targetChatId, currentHistory, assistantMsg.id);
     },
     [
@@ -345,8 +552,31 @@ export function App() {
       ensureChatAndAddMessage,
       generateId,
       runAssistantStream,
+      runAudioGeneration,
+      runImageGeneration,
       stopSpeaking,
     ]
+  );
+
+  const handleRegenerateImage = useCallback(
+    (artifact: MessageArtifact) => {
+      if (!activeChat || streamingMsgId || !artifact.prompt) return;
+      const assistantMsg: Message = {
+        id: generateId(),
+        role: 'assistant',
+        content: '',
+        createdAt: Date.now(),
+        modelId: activeModel?.id,
+      };
+      ensureChatAndAddMessage(assistantMsg, activeChat.id);
+      void runImageGeneration(
+        activeChat.id,
+        assistantMsg.id,
+        artifact.prompt,
+        artifact.aspectRatio || '1:1'
+      );
+    },
+    [activeChat, activeModel?.id, ensureChatAndAddMessage, generateId, runImageGeneration, streamingMsgId]
   );
 
   const handleStop = () => {
@@ -412,6 +642,32 @@ export function App() {
     ]
   );
 
+  // Sleek <400ms startup splash while checking HttpOnly session cookie
+  if (authSyncStatus === 'initializing') {
+    return (
+      <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-white text-[#1F1F1F] dark:bg-[#131314] dark:text-[#E3E3E3]">
+        <JimmyLogo size={42} animate />
+        <div className="text-sm font-medium text-[#5F6368] dark:text-[#9AA0A6]">
+          Starting AskJimmy...
+        </div>
+      </div>
+    );
+  }
+
+  // First-visit Standalone AskJimmy Login Gate
+  if (shouldShowLoginGate(authSyncStatus)) {
+    return (
+      <LoginGate
+        onContinueWithGoogle={() => void handleSignInGoogle()}
+        onContinueAsGuest={handleContinueAsGuest}
+        isLoading={syncStatus === 'syncing'}
+        errorMessage={syncError}
+      />
+    );
+  }
+
+  const syncBadge = getAuthSyncBadge(authSyncStatus);
+
   const isSidebarOpen =
     typeof window !== 'undefined' && window.innerWidth >= 768
       ? sidebarDesktopOpen
@@ -442,14 +698,14 @@ export function App() {
         onRenameFolder={renameFolder}
         onToggleFolderCollapsed={toggleFolderCollapsed}
         onDeleteFolder={deleteFolder}
-        onOpenUserSettings={() => setByokOpen(true)}
+        onOpenUserSettings={() => openProfileHub('keys')}
         onOpenAdminPanel={() => setAdminOpen(true)}
         isAdmin={isAdmin}
         resolvedDark={resolvedDark}
         onToggleTheme={toggleTheme}
         syncStatus={syncStatus}
         syncError={syncError}
-        sessionExpired={sessionExpired}
+        sessionExpired={authSyncStatus === 'reauth_required'}
         lastSyncedAt={lastSyncedAt}
         hasDriveClientId={Boolean(GOOGLE_CLIENT_ID)}
         onSyncDrive={() => void handleSyncToDrive()}
@@ -458,7 +714,7 @@ export function App() {
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-x-hidden">
-        {/* Top Bar */}
+        {/* Clean Non-Clashing Top Bar */}
         <header
           className="flex shrink-0 items-center justify-between gap-2 px-3 py-2.5 sm:px-5"
           style={{ paddingTop: 'max(0.625rem, env(safe-area-inset-top))' }}
@@ -487,7 +743,7 @@ export function App() {
 
             <div className="flex items-center gap-2 px-1">
               <JimmyLogo size={22} />
-              <span className="hidden text-lg font-medium tracking-tight sm:inline">Jimmy</span>
+              <span className="hidden text-lg font-medium tracking-tight sm:inline">AskJimmy</span>
             </div>
 
             <ModelSelector
@@ -515,7 +771,6 @@ export function App() {
                   {kaggleStatus.state === 'online'
                     ? kaggleStatus.gpuTier === 'dual-t4' ||
                       kaggleStatus.acceleratorTier === 'dual-t4' ||
-                      kaggleStatus.notebookSlug === 'notebookcb51bda80e' ||
                       kaggleStatus.activeModel?.includes('32B')
                       ? 'GPU Online • 32B Dual-T4'
                       : 'GPU Online • 14B T4'
@@ -545,16 +800,6 @@ export function App() {
               </div>
             )}
 
-            {sessionExpired && (
-              <button
-                type="button"
-                onClick={() => void handleSignInGoogle()}
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
-              >
-                Session expired — Reconnect Google
-              </button>
-            )}
-
             {!isOnline && (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400">
                 <WifiOff className="h-3.5 w-3.5" />
@@ -562,27 +807,52 @@ export function App() {
               </span>
             )}
 
+            {/* Compact Mode Pill */}
             <button
               type="button"
-              onClick={() => setByokOpen(true)}
-              title="My API Keys & Models (BYOK)"
+              onClick={() => openProfileHub('keys')}
+              title="API Keys & Mode"
               className="hidden items-center gap-1 rounded-full border border-[#E3E3E3] px-2.5 py-1 text-[11px] font-medium hover:bg-black/5 dark:border-[#3C4043] dark:hover:bg-white/5 sm:inline-flex"
             >
               <KeyRound className="h-3 w-3 text-[#0B57D0] dark:text-[#A8C7FA]" />
               <span>{byokSettings.useByokMode || !isApproved ? 'BYOK' : 'Hosted'}</span>
             </button>
 
-            {lastSyncedAt && (
+            {/* Single Unified Auth/Sync Status Pill (NEVER contradictory) */}
+            {syncBadge.showReconnect ? (
               <button
                 type="button"
-                onClick={() => void handleSyncToDrive()}
-                title="Synced to your Google Drive — click to sync again"
+                onClick={() => void handleSignInGoogle()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+              >
+                <AlertCircle className="h-3.5 w-3.5" />
+                <span>{syncBadge.label}</span>
+              </button>
+            ) : syncBadge.showSpinner ? (
+              <span className="hidden items-center gap-1.5 rounded-full border border-[#E3E3E3] px-2.5 py-1 text-[11px] text-[#0B57D0] dark:border-[#3C4043] dark:text-[#A8C7FA] sm:inline-flex">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{syncBadge.label}</span>
+              </span>
+            ) : syncBadge.showDriveSynced ? (
+              <button
+                type="button"
+                onClick={() => openProfileHub('sync')}
+                title="Synced to Google Drive"
                 className="hidden items-center gap-1.5 rounded-full border border-[#E3E3E3] px-2.5 py-1 text-[11px] text-emerald-600 hover:bg-black/5 dark:border-[#3C4043] dark:text-emerald-400 dark:hover:bg-white/5 sm:inline-flex"
               >
                 <Cloud className="h-3.5 w-3.5" />
-                <span>Drive Synced</span>
+                <span>{syncBadge.label}</span>
               </button>
-            )}
+            ) : authSyncStatus === 'sync_error' ? (
+              <button
+                type="button"
+                onClick={() => openProfileHub('sync')}
+                className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400"
+              >
+                <AlertCircle className="h-3.5 w-3.5" />
+                <span>{syncBadge.label}</span>
+              </button>
+            ) : null}
 
             <button
               type="button"
@@ -609,15 +879,8 @@ export function App() {
 
             <AccountMenu
               profile={userProfile}
-              syncStatus={syncStatus}
-              syncError={syncError}
-              lastSyncedAt={lastSyncedAt}
-              hasDriveClientId={Boolean(GOOGLE_CLIENT_ID)}
-              onSignInGoogle={() => void handleSignInGoogle()}
-              onSignOut={handleSignOut}
-              onSyncDrive={() => void handleSyncToDrive()}
-              onRestoreDrive={() => void handleRestoreFromDrive()}
-              onOpenSettings={() => setByokOpen(true)}
+              authSyncStatus={authSyncStatus}
+              onOpenProfileHub={() => openProfileHub('profile')}
             />
           </div>
         </header>
@@ -631,7 +894,9 @@ export function App() {
           {!activeChat || activeChat.messages.length === 0 ? (
             <div className="flex min-h-full flex-col">
               <WelcomeScreen
+                profile={userProfile}
                 onSelectPrompt={(p) => handleSend(p, [])}
+                onSelectTool={(mode) => setComposerToolMode(mode)}
                 showDriveLoginCard={
                   userProfile.mode === 'guest' &&
                   Boolean(GOOGLE_CLIENT_ID) &&
@@ -658,6 +923,8 @@ export function App() {
                     msg.role === 'user' ? handleEditUserMessage : undefined
                   }
                   onToggleSpeak={msg.role === 'assistant' ? speakText : undefined}
+                  onOpenArtifact={(art) => setActiveArtifact(art)}
+                  onRegenerateImage={handleRegenerateImage}
                 />
               ))}
             </div>
@@ -698,20 +965,43 @@ export function App() {
           onStop={handleStop}
           isGenerating={streamingMsgId !== null}
           sendOnEnter={byokSettings.sendOnEnter}
+          toolMode={composerToolMode}
+          onChangeToolMode={setComposerToolMode}
         />
       </main>
 
-      <ByokSettingsModal
-        isOpen={byokOpen}
-        onClose={() => setByokOpen(false)}
+      {/* Collapsible Artifact Preview Drawer */}
+      <ArtifactDrawer
+        artifact={activeArtifact}
+        onClose={() => setActiveArtifact(null)}
+        onRegenerateImage={handleRegenerateImage}
+      />
+
+      {/* Unified 4-Tab Profile & Settings Hub */}
+      <ProfileSettingsModal
+        isOpen={profileHubOpen}
+        initialTab={profileHubTab}
+        onClose={() => setProfileHubOpen(false)}
+        profile={userProfile}
+        authSyncStatus={authSyncStatus}
+        syncError={syncError}
+        lastSyncedAt={lastSyncedAt}
+        isAdmin={isAdmin}
+        isApprovedUser={isApproved}
         settings={byokSettings}
         onUpdateSettings={setByokSettings}
+        ttsSettings={ttsSettings}
+        onUpdateTtsSettings={handleUpdateTtsSettings}
+        activeTtsEngine={activeTtsEngine}
         theme={theme}
         onChangeTheme={setTheme}
-        onClearChats={clearAllChats}
+        onSignInGoogle={() => void handleSignInGoogle()}
+        onSignOut={handleSignOut}
         onSyncDrive={() => void handleSyncToDrive()}
         onRestoreDrive={() => void handleRestoreFromDrive()}
-        isApprovedUser={isApproved}
+        onClearChats={clearAllChats}
+        onExportJsonBackup={exportLocalBackupPayload}
+        onImportJsonBackup={importLocalBackupPayload}
       />
 
       {isAdmin && (
@@ -725,6 +1015,7 @@ export function App() {
           }}
           googleToken={googleToken}
           isAdmin={isAdmin}
+          serverAuthEnabled={serverAuthEnabled}
           onConfigSaved={() => void refreshWorkerUser()}
         />
       )}

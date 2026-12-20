@@ -3,6 +3,7 @@ import {
   DEFAULT_BYOK_MODELS,
   DEFAULT_BYOK_SETTINGS,
   GOOGLE_CLIENT_ID,
+  type AuthSyncStatus,
   type ByokSettings,
   type ChatSession,
   type DriveBackupPayload,
@@ -16,16 +17,25 @@ import {
 } from '../types';
 import { loadChatsFromDB, loadFoldersFromDB, saveChatsToDB, saveFoldersToDB } from '../services/db';
 import {
+  computeProactiveRefreshDelayMs,
+  deriveAuthSyncStatus,
+  isGuestModePersisted,
+  setGuestModePersisted,
+} from '../services/authSyncState';
+import {
   clearDriveToken,
   computePayloadContentHash,
-  ensureValidGoogleToken,
+  fetchServerAuthStatus,
   getSavedDriveToken,
   getTokenExpiresAt,
   GoogleSessionExpiredError,
+  logoutServerSession,
   mergeDriveBackups,
+  refreshViaServerCookie,
   restoreBackupFromDrive,
   setLastSyncedHash,
   signInWithGoogle,
+  startServerGoogleLogin,
   syncBackupToDrive,
 } from '../services/googleDrive';
 import { fetchWorkerMe } from '../services/workerApi';
@@ -55,6 +65,10 @@ export function useAppState() {
   const [googleToken, setGoogleToken] = useState<string | null>(() => getSavedDriveToken());
   const [sessionExpired, setSessionExpired] = useState(false);
   const [workerUser, setWorkerUser] = useState<WorkerMeResponse | null>(null);
+  const [isInitializingAuth, setIsInitializingAuth] = useState(true);
+  const [serverAuthEnabled, setServerAuthEnabled] = useState(false);
+  const [guestOptIn, setGuestOptIn] = useState<boolean>(() => isGuestModePersisted());
+  const [tokenExpiresInSec, setTokenExpiresInSec] = useState<number>(3600);
 
   const [byokSettings, setByokSettings] = useState<ByokSettings>(() => {
     try {
@@ -261,20 +275,41 @@ export function useAppState() {
     };
   }, []);
 
-  // Proactive silent refresh 3 minutes before token expiry
+  // Proactive silent refresh at (expires_in - 300s) and on tab wake (visibilitychange)
   useEffect(() => {
-    if (!googleToken || !GOOGLE_CLIENT_ID) return;
-    const checkAndRefresh = () => {
-      const exp = getTokenExpiresAt();
-      if (!exp || Date.now() >= exp) {
-        void ensureValidGoogleToken(GOOGLE_CLIENT_ID, true).catch(() => {
-          // Listener handles jimmy:google-session-expired if interaction is required
+    if (!googleToken || !GOOGLE_CLIENT_ID || !serverAuthEnabled) return;
+
+    const triggerSilentRefresh = () => {
+      void refreshViaServerCookie()
+        .then((res) => {
+          if (res?.access_token) {
+            setGoogleToken(res.access_token);
+            setTokenExpiresInSec(res.expires_in);
+            setSessionExpired(false);
+          }
+        })
+        .catch(() => {
+          // Handled by jimmy:google-session-expired event if revoked
         });
+    };
+
+    const delayMs = computeProactiveRefreshDelayMs(tokenExpiresInSec);
+    const timer = window.setTimeout(triggerSilentRefresh, delayMs);
+
+    const onWake = () => {
+      if (document.visibilityState !== 'visible') return;
+      const exp = getTokenExpiresAt();
+      if (!exp || Date.now() >= exp - 120_000) {
+        triggerSilentRefresh();
       }
     };
-    const timer = window.setInterval(checkAndRefresh, 45_000);
-    return () => window.clearInterval(timer);
-  }, [googleToken]);
+    document.addEventListener('visibilitychange', onWake);
+
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onWake);
+    };
+  }, [googleToken, serverAuthEnabled, tokenExpiresInSec]);
 
   useEffect(() => {
     if (googleToken) {
@@ -598,23 +633,58 @@ export function useAppState() {
     [buildCurrentPayload, fetchAndMergeFromDrive, recordSyncFailure, recordSyncSuccess]
   );
 
-  // On page reload while signed in, silently renew token if needed and fetch-and-merge from Drive
+  // Startup session bootstrap: check server OAuth cookie silently (<400ms target), then hydrate Drive
   useEffect(() => {
-    if (!dbLoaded || userProfile.mode !== 'google' || !GOOGLE_CLIENT_ID) return;
+    if (!dbLoaded) return;
     if (startupSyncAttemptedRef.current) return;
     startupSyncAttemptedRef.current = true;
 
     void (async () => {
       try {
-        const token = await ensureValidGoogleToken(GOOGLE_CLIENT_ID);
-        setGoogleToken(token);
-        setSessionExpired(false);
-        await fetchAndMergeFromDrive(false);
+        const srvEnabled = await fetchServerAuthStatus();
+        setServerAuthEnabled(srvEnabled);
+
+        if (srvEnabled) {
+          const refreshed = await refreshViaServerCookie().catch((err) => {
+            if (err instanceof GoogleSessionExpiredError) {
+              setSessionExpired(true);
+            }
+            return null;
+          });
+          if (refreshed?.access_token) {
+            setGoogleToken(refreshed.access_token);
+            setTokenExpiresInSec(refreshed.expires_in);
+            setUserProfile(refreshed.user);
+            setSessionExpired(false);
+            setIsInitializingAuth(false);
+            await Promise.all([
+              refreshWorkerUser(refreshed.access_token),
+              fetchAndMergeFromDrive(false),
+            ]);
+            return;
+          }
+        }
+
+        // Fallback: if user already had a valid in-session GIS token
+        const saved = getSavedDriveToken();
+        if (saved && userProfile.mode === 'google') {
+          setGoogleToken(saved);
+          setSessionExpired(false);
+          setIsInitializingAuth(false);
+          await fetchAndMergeFromDrive(false);
+          return;
+        }
+
+        if (userProfile.mode === 'google' && !saved) {
+          setSessionExpired(true);
+        }
       } catch (err) {
         recordSyncFailure(err, 'Google session expired — please reconnect Google.');
+      } finally {
+        setIsInitializingAuth(false);
       }
     })();
-  }, [dbLoaded, userProfile.mode, fetchAndMergeFromDrive, recordSyncFailure]);
+  }, [dbLoaded, userProfile.mode, fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser]);
 
   // Automatic 800ms debounced background sync on chat/folder mutations
   useEffect(() => {
@@ -664,8 +734,21 @@ export function useAppState() {
     };
   }, [userProfile.mode, pushCurrentStateToDrive]);
 
+  const handleContinueAsGuest = useCallback(() => {
+    setGuestModePersisted(true);
+    setGuestOptIn(true);
+    setUserProfile({ mode: 'guest', name: 'Guest' });
+  }, []);
+
   const handleSignInGoogle = useCallback(async () => {
     setSyncError(null);
+    const srvEnabled = await fetchServerAuthStatus();
+    setServerAuthEnabled(srvEnabled);
+    if (srvEnabled) {
+      startServerGoogleLogin(sessionExpired);
+      return;
+    }
+
     setSyncStatus('syncing');
     try {
       const { token, profile } = await signInWithGoogle(GOOGLE_CLIENT_ID);
@@ -677,11 +760,14 @@ export function useAppState() {
     } catch (err) {
       recordSyncFailure(err, 'Google Sign-In failed.');
     }
-  }, [fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser]);
+  }, [fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser, sessionExpired]);
 
   const handleSignOut = useCallback(() => {
+    void logoutServerSession();
     clearDriveToken();
     setLastSyncedHash(null);
+    setGuestModePersisted(false);
+    setGuestOptIn(false);
     setGoogleToken(null);
     setSessionExpired(false);
     setWorkerUser(null);
@@ -693,6 +779,19 @@ export function useAppState() {
     hasPendingSyncRef.current = false;
   }, []);
 
+  const authSyncStatus: AuthSyncStatus = useMemo(
+    () =>
+      deriveAuthSyncStatus({
+        isInitializing: !dbLoaded || isInitializingAuth,
+        isGoogleMode: userProfile.mode === 'google',
+        hasGuestOptIn: guestOptIn,
+        hasValidToken: Boolean(googleToken),
+        sessionExpired,
+        syncState: syncStatus,
+      }),
+    [dbLoaded, isInitializingAuth, userProfile.mode, guestOptIn, googleToken, sessionExpired, syncStatus]
+  );
+
   const handleSyncToDrive = useCallback(async () => {
     await pushCurrentStateToDrive({ interactive: true, force: true });
   }, [pushCurrentStateToDrive]);
@@ -700,6 +799,24 @@ export function useAppState() {
   const handleRestoreFromDrive = useCallback(async () => {
     await fetchAndMergeFromDrive(true);
   }, [fetchAndMergeFromDrive]);
+
+  const exportLocalBackupPayload = useCallback((): DriveBackupPayload => {
+    return buildCurrentPayload();
+  }, [buildCurrentPayload]);
+
+  const importLocalBackupPayload = useCallback(
+    (incoming: DriveBackupPayload) => {
+      const localPayload = buildCurrentPayload();
+      const { merged } = mergeDriveBackups(localPayload, incoming);
+      setChats(merged.chats);
+      setFolders(merged.folders);
+      setByokSettings(merged.byokSettings);
+      setDeletedChatIds(merged.deletedChatIds || {});
+      setDeletedFolderIds(merged.deletedFolderIds || {});
+      markDirty();
+    },
+    [buildCurrentPayload, markDirty]
+  );
 
   return {
     chats,
@@ -715,6 +832,8 @@ export function useAppState() {
     setByokSettings,
     userProfile,
     syncStatus,
+    authSyncStatus,
+    serverAuthEnabled,
     syncError,
     lastSyncedAt,
     startNewChat,
@@ -730,10 +849,13 @@ export function useAppState() {
     renameFolder,
     toggleFolderCollapsed,
     deleteFolder,
+    handleContinueAsGuest,
     handleSignInGoogle,
     handleSignOut,
     handleSyncToDrive,
     handleRestoreFromDrive,
+    exportLocalBackupPayload,
+    importLocalBackupPayload,
     refreshWorkerUser,
     generateId,
   };

@@ -116,6 +116,7 @@ interface AdminPanelModalProps {
   onClose: () => void;
   googleToken: string | null;
   isAdmin: boolean;
+  serverAuthEnabled?: boolean;
   onConfigSaved: () => void;
 }
 
@@ -124,6 +125,7 @@ export function AdminPanelModal({
   onClose,
   googleToken,
   isAdmin,
+  serverAuthEnabled = false,
   onConfigSaved,
 }: AdminPanelModalProps) {
   const [loading, setLoading] = useState(false);
@@ -413,6 +415,17 @@ export function AdminPanelModal({
         </div>
 
         {loading && <p className="py-8 text-center text-sm text-[#5F6368]">Loading Worker config...</p>}
+        {!serverAuthEnabled && (
+          <div className="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200">
+            <div className="font-semibold">Permanent Zero-Popup Google OAuth Setup (Admin Note)</div>
+            <p className="mt-1">
+              <code>GOOGLE_CLIENT_SECRET</code> is not yet configured on the Worker, so clients are using GIS fallback.
+              Run <code>npx wrangler secret put GOOGLE_CLIENT_SECRET</code> in <code>workers/jimmy-api-proxy/</code> and
+              add <code>https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev/auth/callback</code> as an Authorized
+              Redirect URI in Google Cloud Console.
+            </p>
+          </div>
+        )}
         {error && (
           <p className="mb-4 rounded-xl bg-rose-500/10 px-3 py-2 text-xs text-rose-500">{error}</p>
         )}

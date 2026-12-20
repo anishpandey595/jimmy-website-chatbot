@@ -19,6 +19,15 @@ const PROVIDER_LABELS: Record<ProviderId, string> = {
   custom: 'Custom Endpoint',
 };
 
+const BADGE_LABELS: Record<CapabilityBadge, string> = {
+  Vision: 'Reads Vision',
+  Reasoning: 'Reasoning',
+  Fast: 'Fast',
+  Audio: 'Reads Audio',
+  PDF: 'Reads PDF',
+  Code: 'Code',
+};
+
 const BADGE_STYLES: Record<CapabilityBadge, string> = {
   Vision: 'bg-blue-500/15 text-blue-600 dark:text-[#8AB4F8]',
   Reasoning: 'bg-purple-500/15 text-purple-600 dark:text-[#C58AF9]',
@@ -119,7 +128,7 @@ export function ModelSelector({
                                 key={badge}
                                 className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${BADGE_STYLES[badge]}`}
                               >
-                                {badge}
+                                {BADGE_LABELS[badge] || badge}
                               </span>
                             ))}
                           </div>
@@ -132,6 +141,9 @@ export function ModelSelector({
               </div>
             </div>
           ))}
+          <div className="mt-2 border-t border-[#E3E3E3] px-2.5 pt-2 pb-1 text-[11px] text-[#5F6368] dark:border-[#3C4043] dark:text-[#9AA0A6]">
+            Create Image, PDF &amp; Audio tools work with any model.
+          </div>
         </div>
       )}
     </div>

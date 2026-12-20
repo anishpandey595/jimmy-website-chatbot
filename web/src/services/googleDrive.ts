@@ -1,8 +1,11 @@
 import {
   DEFAULT_BYOK_SETTINGS,
   GOOGLE_CLIENT_ID,
+  WORKER_URL,
   type ByokSettings,
   type DriveBackupPayload,
+  type Message,
+  type MessageArtifact,
   type UserProfile,
 } from '../types';
 
@@ -60,6 +63,104 @@ let gisScriptPromise: Promise<void> | null = null;
 let inflightRefreshPromise: Promise<string> | null = null;
 let inflightFolderPromise: Promise<string> | null = null;
 let inflightSyncPromise: Promise<number> | null = null;
+let cachedServerAuthEnabled: boolean | null = null;
+
+export function resetServerAuthCache(): void {
+  cachedServerAuthEnabled = null;
+}
+
+export async function fetchServerAuthStatus(): Promise<boolean> {
+  if (cachedServerAuthEnabled !== null) return cachedServerAuthEnabled;
+  if (!WORKER_URL) {
+    cachedServerAuthEnabled = false;
+    return false;
+  }
+  try {
+    const res = await fetch(`${WORKER_URL}/auth/status`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      cachedServerAuthEnabled = false;
+      return false;
+    }
+    const data = (await res.json()) as { serverAuthEnabled?: boolean };
+    cachedServerAuthEnabled = Boolean(data.serverAuthEnabled);
+    return cachedServerAuthEnabled;
+  } catch {
+    cachedServerAuthEnabled = false;
+    return false;
+  }
+}
+
+export async function refreshViaServerCookie(): Promise<{
+  access_token: string;
+  expires_in: number;
+  user: UserProfile;
+} | null> {
+  if (!WORKER_URL) return null;
+  const res = await fetch(`${WORKER_URL}/auth/refresh`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (res.status === 401) {
+    const err = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
+    if (err.code === 'refresh_revoked') {
+      clearDriveToken(false);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('jimmy:google-session-expired'));
+      }
+      throw new GoogleSessionExpiredError(
+        err.error || 'Google session revoked or expired. Please reconnect Google.'
+      );
+    }
+    return null;
+  }
+  if (!res.ok) {
+    return null;
+  }
+  const data = (await res.json()) as {
+    access_token?: string;
+    expires_in?: number;
+    user?: { name?: string; email?: string; picture?: string };
+  };
+  if (!data.access_token) return null;
+  saveDriveToken(data.access_token, data.expires_in || 3600);
+  const profile: UserProfile = {
+    mode: 'google',
+    name: data.user?.name || data.user?.email || 'Google User',
+    email: data.user?.email,
+    picture: data.user?.picture,
+  };
+  return {
+    access_token: data.access_token,
+    expires_in: Number(data.expires_in || 3600),
+    user: profile,
+  };
+}
+
+export function startServerGoogleLogin(reconsent = false): void {
+  if (!WORKER_URL || typeof window === 'undefined') return;
+  const returnTo = `${window.location.origin}${window.location.pathname}`;
+  const url = new URL(`${WORKER_URL}/auth/login`);
+  url.searchParams.set('return_to', returnTo);
+  if (reconsent) {
+    url.searchParams.set('reconsent', '1');
+  }
+  window.location.href = url.toString();
+}
+
+export async function logoutServerSession(): Promise<void> {
+  if (!WORKER_URL) return;
+  try {
+    await fetch(`${WORKER_URL}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+  } catch {
+    // Ignore network errors on logout
+  }
+}
 
 function loadGisScript(): Promise<void> {
   if (window.google?.accounts?.oauth2) return Promise.resolve();
@@ -208,9 +309,9 @@ async function requestGisToken(clientId: string, prompt: '' | 'consent'): Promis
 }
 
 /**
- * Ensures a valid Google OAuth token is available.
- * Silently refreshes via GIS `tokenClient.requestAccessToken({ prompt: "" })`
- * 3 minutes before expiry (or when `forceRefresh` is true).
+ * Ensures a valid Google OAuth token is available with ZERO popups.
+ * Uses cached token first, then silently refreshes via Worker HttpOnly cookie (`/auth/refresh`).
+ * NEVER invokes GIS `requestAccessToken` outside a direct user click.
  */
 export async function ensureValidGoogleToken(
   clientId = GOOGLE_CLIENT_ID,
@@ -232,7 +333,19 @@ export async function ensureValidGoogleToken(
     return inflightRefreshPromise;
   }
 
-  inflightRefreshPromise = requestGisToken(cid, '').finally(() => {
+  inflightRefreshPromise = (async () => {
+    const serverEnabled = await fetchServerAuthStatus();
+    if (serverEnabled) {
+      const refreshed = await refreshViaServerCookie();
+      if (refreshed?.access_token) {
+        return refreshed.access_token;
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('jimmy:google-session-expired'));
+    }
+    throw new GoogleSessionExpiredError('Session expired — please reconnect Google.');
+  })().finally(() => {
     inflightRefreshPromise = null;
   });
   return inflightRefreshPromise;
@@ -456,6 +569,41 @@ export function sanitizeByokSettingsForBackup(
   };
 }
 
+const MAX_DRIVE_ATTACHMENT_DATAURL_LEN = 131_072; // 128 KB cap for Drive JSON compactness
+
+function sanitizeArtifactForBackup(art: MessageArtifact): MessageArtifact {
+  const isLocalBinaryUrl =
+    typeof art.url === 'string' &&
+    (art.url.startsWith('data:') || art.url.startsWith('blob:'));
+  return {
+    ...art,
+    // Never store raw base64 images/audio inside jimmy_ai_backup.json
+    url: isLocalBinaryUrl ? undefined : art.url,
+  };
+}
+
+function sanitizeMessageForBackup(msg: Message): Message {
+  const cleanAttachments = Array.isArray(msg.attachments)
+    ? msg.attachments.map((att) => ({
+        ...att,
+        dataUrl:
+          typeof att.dataUrl === 'string' && att.dataUrl.length > MAX_DRIVE_ATTACHMENT_DATAURL_LEN
+            ? ''
+            : att.dataUrl,
+      }))
+    : undefined;
+
+  const cleanArtifacts = Array.isArray(msg.artifacts)
+    ? msg.artifacts.map(sanitizeArtifactForBackup)
+    : undefined;
+
+  return {
+    ...msg,
+    ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
+    ...(cleanArtifacts ? { artifacts: cleanArtifacts } : {}),
+  };
+}
+
 export function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload {
   const now = Date.now();
   return {
@@ -466,7 +614,7 @@ export function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupP
           id: c.id,
           title: c.title || 'New chat',
           folderId: c.folderId ?? null,
-          messages: Array.isArray(c.messages) ? c.messages : [],
+          messages: Array.isArray(c.messages) ? c.messages.map(sanitizeMessageForBackup) : [],
           createdAt: c.createdAt || now,
           updatedAt: c.updatedAt || c.createdAt || now,
           ...(c.pinned ? { pinned: true } : {}),
