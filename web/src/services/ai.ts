@@ -177,9 +177,15 @@ async function consumeSSE(
           }
         } else {
           const delta = parsed?.choices?.[0]?.delta;
-          if (typeof delta?.reasoning_content === 'string') {
+          const reasoningDelta =
+            typeof delta?.reasoning_content === 'string'
+              ? delta.reasoning_content
+              : typeof delta?.reasoning === 'string'
+                ? delta.reasoning
+                : '';
+          if (reasoningDelta) {
             if (!content && !reasoning) callbacks.onStatus?.(null);
-            reasoning += delta.reasoning_content;
+            reasoning += reasoningDelta;
             callbacks.onChunk(content, reasoning);
           }
           if (typeof delta?.content === 'string') {

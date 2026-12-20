@@ -2,7 +2,14 @@ export type Role = 'user' | 'assistant';
 
 export type ProviderId = 'gemini' | 'groq' | 'nvidia' | 'grok' | 'kaggle' | 'openrouter' | 'custom';
 
-export type CapabilityBadge = 'Vision' | 'Reasoning' | 'Fast' | 'Audio' | 'PDF' | 'Code';
+export type CapabilityBadge =
+  | 'Vision'
+  | 'Reasoning'
+  | 'Fast'
+  | 'Audio'
+  | 'PDF'
+  | 'Code'
+  | 'Uncensored';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 

@@ -54,17 +54,44 @@ const FAST_14B_PRESETS: Array<{ id: string; label: string }> = [
   { id: '__custom__', label: 'Custom Hugging Face GGUF / Ollama Model ID...' },
 ];
 
-const DUAL_32B_PRESETS: Array<{ id: string; label: string }> = [
+const DUAL_32B_PRESETS: Array<{
+  id: string;
+  label: string;
+  summary: string;
+  badges: string[];
+}> = [
   {
-    id: 'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M',
-    label: 'QwQ-32B Abliterated (Reasoning / General Uncensored)',
+    id: 'huihui_ai/Qwen3.8-abliterated:27b',
+    label: 'Qwen 3.8 27B Abliterated (Deep Analysis + Coding + Vision)',
+    summary: 'Best Overall: Deep Software Analysis, Coding, Vision, 32K Context — Default',
+    badges: ['Reasoning', 'Code', 'Reads Vision', 'Uncensored'],
   },
   {
-    id: 'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M',
-    label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
+    id: 'huihui_ai/qwen3-coder-abliterated:30b',
+    label: 'Qwen3-Coder 30B-A3B Abliterated (Fast Pure Coding)',
+    summary: 'Fastest Pure Coding MoE, Direct Answers, 32K Context',
+    badges: ['Fast', 'Code', 'Uncensored'],
   },
-  { id: '__custom__', label: 'Custom 32B Hugging Face GGUF / Ollama Model ID...' },
+  {
+    id: '__custom__',
+    label: 'Custom Dual-T4 Ollama / Hugging Face Model ID...',
+    summary: '32K Context • Requires NVIDIA GPU T4 x2 (~30 GB VRAM)',
+    badges: ['Uncensored'],
+  },
 ];
+
+function migrateLegacyDual32bPreset(rawId: string | undefined): string {
+  const trimmed = (rawId || '').trim();
+  if (!trimmed) return DUAL_32B_PRESETS[0].id;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'qwen38-27b' || lower === 'qwq-32b' || lower.includes('qwq-32b') || lower.includes('qwq_32b')) {
+    return DUAL_32B_PRESETS[0].id;
+  }
+  if (lower === 'qwen3-coder-30b' || lower === 'qwen2.5-coder-32b' || lower.includes('qwen2.5-coder-32b')) {
+    return DUAL_32B_PRESETS[1].id;
+  }
+  return trimmed;
+}
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -154,11 +181,12 @@ export function AdminPanelModal({
             }
           }
           if (kc.dual32bModelId) {
-            if (DUAL_32B_PRESETS.some((p) => p.id === kc.dual32bModelId)) {
-              setDual32bPreset(kc.dual32bModelId);
+            const migrated = migrateLegacyDual32bPreset(kc.dual32bModelId);
+            if (DUAL_32B_PRESETS.some((p) => p.id === migrated)) {
+              setDual32bPreset(migrated);
             } else {
               setDual32bPreset('__custom__');
-              setDual32bCustomModel(kc.dual32bModelId);
+              setDual32bCustomModel(migrated);
             }
           }
         }
@@ -288,7 +316,7 @@ export function AdminPanelModal({
       setKaggleStatus(st);
       setStatusMsg(
         tier === 'uncensored_32b'
-          ? `Notebook 2 (${chosenSlug}) pushed for 32B Uncensored on Dual-T4...`
+          ? `Notebook 2 (${chosenSlug}) pushed for Dual-T4 (32K context): ${chosenModel}`
           : `Notebook 1 (${chosenSlug}) pushed for Fast 14B...`
       );
       onConfigSaved();
@@ -304,7 +332,7 @@ export function AdminPanelModal({
     const chosenModel = resolveChosenModel('uncensored_32b');
     const chosenSlug = dual32bSlug.trim() || DEFAULT_DUAL_32B_SLUG;
     if (!chosenModel) {
-      setError('Please enter a valid 32B Hugging Face GGUF / Ollama model ID.');
+      setError('Please enter a valid Dual-T4 Ollama / Hugging Face model ID.');
       return;
     }
     setCellBusy(true);
@@ -322,10 +350,10 @@ export function AdminPanelModal({
       setCopiedCell(true);
       setTimeout(() => setCopiedCell(false), 3000);
       setStatusMsg(
-        `Copied pre-wired 32B cell for "${res.notebookSlug}" (${res.authMode === 'register_token' ? 'KAGGLE_REGISTER_TOKEN' : 'KAGGLE_WEBHOOK_SECRET'}). Paste into Kaggle, select GPU T4 x2 + Internet On, and click Run All.`
+        `Copied pre-wired Dual-T4 (32K ctx) cell for "${res.notebookSlug}" (${res.modelId}). Paste into Kaggle, select GPU T4 x2 + Internet On, and click Run All.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate 32B auto-connect cell');
+      setError(err instanceof Error ? err.message : 'Failed to generate Dual-T4 auto-connect cell');
     } finally {
       setCellBusy(false);
     }
@@ -529,7 +557,7 @@ export function AdminPanelModal({
                     />
                     {kaggleStatus?.state === 'online'
                       ? kaggleStatus.tier === 'uncensored_32b' || kaggleStatus.gpuTier === 'dual-t4'
-                        ? 'Online • 32B'
+                        ? 'Online • Dual-T4'
                         : 'Online • 14B'
                       : kaggleStatus?.state === 'starting'
                         ? kaggleStatus.stage || 'Starting...'
@@ -646,14 +674,14 @@ export function AdminPanelModal({
                   </div>
                 </div>
 
-                {/* Notebook 2 — Uncensored 32B (GPU T4 x2) */}
+                {/* Notebook 2 — Uncensored Dual-T4 (GPU T4 x2 • 32K Context) */}
                 <div className="flex flex-col justify-between rounded-2xl border border-[#0B57D0]/40 bg-white p-3.5 dark:border-[#A8C7FA]/40 dark:bg-[#1E1F20]">
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div>
-                        <div className="text-xs font-semibold">Notebook 2 — Uncensored 32B</div>
+                        <div className="text-xs font-semibold">Notebook 2 — Uncensored Dual-T4</div>
                         <div className="text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
-                          Dedicated Dual-T4 (~30 GB VRAM)
+                          Qwen 3.8 27B / Qwen3-Coder 30B • 32K Context
                         </div>
                       </div>
                       <span className="rounded-full bg-[#E8F0FE] px-2 py-0.5 text-[10px] font-semibold text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]">
@@ -662,7 +690,7 @@ export function AdminPanelModal({
                     </div>
 
                     <p className="rounded-lg bg-amber-500/10 px-2.5 py-1 text-[10px] font-medium text-amber-800 dark:text-amber-200">
-                      Use GPU T4 x2 + Internet On (do NOT select TPU v5e-8).
+                      Notebook: <code>jimmy-uncensored-32b</code> • Accelerator: <code>GPU T4 x2</code> • Internet: <code>On</code> (never <code>TPU v5e-8</code>).
                     </p>
 
                     <div>
@@ -680,7 +708,7 @@ export function AdminPanelModal({
 
                     <div>
                       <label className="mb-1 block text-[10px] font-medium text-[#5F6368] dark:text-[#9AA0A6]">
-                        32B Uncensored Preset
+                        Dual-T4 Champion Preset (32K Context)
                       </label>
                       <select
                         value={dual32bPreset}
@@ -693,6 +721,30 @@ export function AdminPanelModal({
                           </option>
                         ))}
                       </select>
+                      {(() => {
+                        const activePreset =
+                          DUAL_32B_PRESETS.find((p) => p.id === dual32bPreset) || DUAL_32B_PRESETS[0];
+                        return (
+                          <div className="mt-1.5 space-y-1">
+                            <p className="text-[10px] text-[#5F6368] dark:text-[#9AA0A6]">
+                              {activePreset.summary}
+                            </p>
+                            <div className="flex flex-wrap gap-1">
+                              {activePreset.badges.map((badge) => (
+                                <span
+                                  key={badge}
+                                  className="rounded-md bg-[#E8F0FE] px-1.5 py-0.5 text-[9px] font-medium text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]"
+                                >
+                                  {badge}
+                                </span>
+                              ))}
+                              <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-600 dark:text-emerald-400">
+                                32K ctx
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {dual32bPreset === '__custom__' && (
@@ -700,7 +752,7 @@ export function AdminPanelModal({
                         type="text"
                         value={dual32bCustomModel}
                         onChange={(e) => setDual32bCustomModel(e.target.value)}
-                        placeholder="hf.co/bartowski/model-32B-GGUF:Q4_K_M"
+                        placeholder="huihui_ai/Qwen3.8-abliterated:27b"
                         className="w-full rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-2.5 py-1.5 text-[16px] outline-none dark:border-[#3C4043] dark:bg-[#131314] sm:text-xs"
                       />
                     )}
@@ -715,7 +767,7 @@ export function AdminPanelModal({
                         className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F]"
                       >
                         <Play className="h-3.5 w-3.5" />
-                        <span>Start 32B</span>
+                        <span>Start Dual-T4</span>
                       </button>
                       <button
                         type="button"
@@ -736,10 +788,10 @@ export function AdminPanelModal({
                       <Copy className="h-3.5 w-3.5" />
                       <span>
                         {cellBusy
-                          ? 'Generating 32B Cell...'
+                          ? 'Generating Dual-T4 Cell...'
                           : copiedCell
-                            ? 'Copied 32B Auto-Connect Cell!'
-                            : 'Copy 32B Auto-Connect Kaggle Cell'}
+                            ? 'Copied Auto-Connect Kaggle Cell!'
+                            : 'Copy Auto-Connect Kaggle Cell'}
                       </span>
                     </button>
                   </div>
@@ -756,7 +808,7 @@ export function AdminPanelModal({
                     <ChevronDown
                       className={`h-3.5 w-3.5 transition-transform ${showCellPreview ? 'rotate-180' : ''}`}
                     />
-                    <span>Preview generated 32B cell (contains live run token — admin only)</span>
+                    <span>Preview generated Dual-T4 cell (contains live run token — admin only)</span>
                   </button>
                   {showCellPreview && (
                     <pre className="jimmy-scroll mt-2 max-h-44 overflow-auto rounded-xl border border-[#E3E3E3] bg-white p-2.5 text-[10px] leading-relaxed dark:border-[#3C4043] dark:bg-[#1E1F20]">

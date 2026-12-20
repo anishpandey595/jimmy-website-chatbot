@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -7,7 +7,7 @@ import rehypeKatex from 'rehype-katex';
 import rehypeSanitize from 'rehype-sanitize';
 import {
   Check,
-  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { loadMediaBlob } from '../services/db';
 import { downloadPdfFromMarkdown } from '../services/pdfExport';
+import { parseThinkingContent } from '../services/thinkingParser';
 import type { Message, MessageArtifact } from '../types';
 import { JimmyLogo } from './JimmyLogo';
 
@@ -285,13 +286,38 @@ export function ChatMessage({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(message.content);
+  const [thinkExpanded, setThinkExpanded] = useState(false);
+  const prevThinkingOpenRef = useRef(false);
+
+  const parsedAssistant = useMemo(
+    () =>
+      message.role === 'assistant' && !message.isError
+        ? parseThinkingContent(message.content, isStreaming, message.reasoning)
+        : {
+            thinking: '',
+            answer: message.content,
+            isThinkingOpen: false,
+            hasThinking: false,
+          },
+    [message.role, message.isError, message.content, message.reasoning, isStreaming]
+  );
+
+  // Auto-collapse the Thinking accordion the moment </think> closes and the final answer begins
+  useEffect(() => {
+    if (prevThinkingOpenRef.current && !parsedAssistant.isThinkingOpen) {
+      setThinkExpanded(false);
+    }
+    prevThinkingOpenRef.current = parsedAssistant.isThinkingOpen;
+  }, [parsedAssistant.isThinkingOpen]);
+
+  const cleanAnswer = parsedAssistant.answer;
 
   const handleExportPdf = async () => {
-    if (!message.content.trim() || exportingPdf) return;
+    if (!cleanAnswer.trim() || exportingPdf) return;
     setExportingPdf(true);
     try {
-      const firstLine = message.content.split('\n')[0]?.replace(/^#+\s*/, '').slice(0, 60) || 'AskJimmy Response';
-      await downloadPdfFromMarkdown(firstLine, message.content);
+      const firstLine = cleanAnswer.split('\n')[0]?.replace(/^#+\s*/, '').slice(0, 60) || 'AskJimmy Response';
+      await downloadPdfFromMarkdown(firstLine, cleanAnswer);
     } finally {
       setExportingPdf(false);
     }
@@ -299,7 +325,7 @@ export function ChatMessage({
 
   const handleCopyMessage = async () => {
     try {
-      await navigator.clipboard.writeText(message.content);
+      await navigator.clipboard.writeText(cleanAnswer);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -417,19 +443,36 @@ export function ChatMessage({
           </div>
         ) : (
           <div className="jimmy-prose text-[#1F1F1F] dark:text-[#E3E3E3]">
-            {message.reasoning && (
-              <details className="mb-3 rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-3.5 py-2 text-xs dark:border-[#3C4043] dark:bg-[#1E1F20]">
-                <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-[#5F6368] select-none dark:text-[#9AA0A6]">
-                  <Sparkles className="h-3.5 w-3.5 text-purple-500 dark:text-[#C58AF9]" />
-                  <span>Reasoning process</span>
-                  <ChevronDown className="ml-auto h-3.5 w-3.5" />
-                </summary>
-                <div className="mt-2 border-t border-[#E3E3E3] pt-2 whitespace-pre-wrap text-[#444746] dark:border-[#3C4043] dark:text-[#C4C7C5]">
-                  {message.reasoning}
-                </div>
-              </details>
+            {parsedAssistant.hasThinking && (
+              <div className="mb-3">
+                <button
+                  type="button"
+                  onClick={() => setThinkExpanded((v) => !v)}
+                  aria-expanded={thinkExpanded}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#E3E3E3] bg-[#F8FAFD] px-3 py-1 text-xs font-medium text-[#5F6368] transition-colors hover:bg-[#EFF3F8] hover:text-[#1F1F1F] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#9AA0A6] dark:hover:bg-[#282A2C] dark:hover:text-[#E3E3E3]"
+                >
+                  <Sparkles
+                    className={`h-3.5 w-3.5 text-purple-500 dark:text-[#C58AF9] ${
+                      parsedAssistant.isThinkingOpen ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  <span className={parsedAssistant.isThinkingOpen ? 'animate-pulse' : ''}>
+                    {parsedAssistant.isThinkingOpen ? 'Thinking...' : 'Thought process'}
+                  </span>
+                  <ChevronRight
+                    className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                      thinkExpanded ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
+                {thinkExpanded && (
+                  <div className="jimmy-scroll mt-2 max-h-72 overflow-y-auto rounded-xl border border-[#E3E3E3] bg-[#F8FAFD] px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-[#444746] dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#C4C7C5]">
+                    {parsedAssistant.thinking || 'Reasoning in progress...'}
+                  </div>
+                )}
+              </div>
             )}
-            {message.content ? (
+            {cleanAnswer ? (
               <ReactMarkdown
                 remarkPlugins={[remarkGfm, remarkMath]}
                 rehypePlugins={[rehypeSanitize, rehypeHighlight, rehypeKatex]}
@@ -450,9 +493,9 @@ export function ChatMessage({
                   },
                 }}
               >
-                {message.content}
+                {cleanAnswer}
               </ReactMarkdown>
-            ) : (
+            ) : !parsedAssistant.isThinkingOpen ? (
               <span className="inline-flex items-center gap-1.5 text-sm text-[#5F6368] dark:text-[#9AA0A6]">
                 <span className="h-2 w-2 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
                 <span className="h-2 w-2 animate-bounce rounded-full bg-purple-500 [animation-delay:-0.15s]" />
@@ -463,7 +506,7 @@ export function ChatMessage({
                   </span>
                 )}
               </span>
-            )}
+            ) : null}
 
             {message.artifacts && message.artifacts.length > 0 && (
               <div className="mt-2 space-y-2">
@@ -480,7 +523,7 @@ export function ChatMessage({
           </div>
         )}
 
-        {!isStreaming && message.content && (
+        {!isStreaming && cleanAnswer && (
           <div className="mt-2 flex flex-wrap items-center gap-1 text-[#5F6368] dark:text-[#9AA0A6]">
             <button
               type="button"
@@ -506,7 +549,7 @@ export function ChatMessage({
             {onToggleSpeak && (
               <button
                 type="button"
-                onClick={() => onToggleSpeak(message.id, message.content)}
+                onClick={() => onToggleSpeak(message.id, cleanAnswer)}
                 title={isSpeaking ? 'Stop reading' : 'Read aloud'}
                 className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors hover:bg-black/5 hover:text-[#1F1F1F] dark:hover:bg-white/10 dark:hover:text-[#E3E3E3]"
               >

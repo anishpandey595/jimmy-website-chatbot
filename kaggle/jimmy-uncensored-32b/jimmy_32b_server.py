@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AskJimmy Dedicated 32B Uncensored Dual-T4 Kaggle GPU Server (notebook: jimmy-uncensored-32b).
+AskJimmy Dedicated Dual-T4 Uncensored Kaggle GPU Server (notebook: jimmy-uncensored-32b).
 
 HARDWARE REQUIREMENT:
   Select Accelerator: "GPU T4 x2" (~30 GB usable VRAM) and Internet: ON.
@@ -13,10 +13,14 @@ SECRETS:
     - KAGGLE_WEBHOOK_SECRET / JIMMY_WEBHOOK_SECRET (fallback, sent via X-Kaggle-Secret)
 
 PRESETS (set JIMMY_MODEL_ID env var to switch):
-  - Reasoning / General Uncensored (default):
-      hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M
-  - Coding Uncensored:
-      hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M
+  - Deep Analysis, Software Architecture, Vision, Tools & Uncensored Reasoning (default):
+      huihui_ai/Qwen3.8-abliterated:27b
+  - Fast Pure Uncensored MoE Coding (no thinking monologue):
+      huihui_ai/qwen3-coder-abliterated:30b
+
+CONTEXT MEMORY:
+  OLLAMA_CONTEXT_LENGTH="32768" (32K tokens) with OLLAMA_FLASH_ATTENTION="1" and
+  OLLAMA_KV_CACHE_TYPE="q8_0" fits safely inside 30 GB Dual-T4 VRAM.
 
 In production, the Admin-only Cloudflare Worker endpoint POST /api/admin/kaggle/cell
 generates a ready-to-paste pre-wired copy of this script with your live run_token and
@@ -35,10 +39,34 @@ import time
 import urllib.error
 import urllib.request
 
-DEFAULT_32B_MODEL = "hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M"
-CODING_32B_MODEL = "hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M"
+DEFAULT_32B_MODEL = "huihui_ai/Qwen3.8-abliterated:27b"
+CODING_32B_MODEL = "huihui_ai/qwen3-coder-abliterated:30b"
 
-MODEL_ID = os.environ.get("JIMMY_MODEL_ID", DEFAULT_32B_MODEL).strip() or DEFAULT_32B_MODEL
+LEGACY_MODEL_MAP = {
+    "qwen38-27b": DEFAULT_32B_MODEL,
+    "qwen3-coder-30b": CODING_32B_MODEL,
+    "qwq-32b": DEFAULT_32B_MODEL,
+    "qwen2.5-coder-32b": CODING_32B_MODEL,
+    "hf.co/bartowski/huihui-ai_qwq-32b-abliterated-gguf:q4_k_m": DEFAULT_32B_MODEL,
+    "hf.co/bartowski/qwen2.5-coder-32b-instruct-abliterated-gguf:q4_k_m": CODING_32B_MODEL,
+}
+
+
+def _resolve_model_id(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return DEFAULT_32B_MODEL
+    lower = cleaned.lower()
+    if lower in LEGACY_MODEL_MAP:
+        return LEGACY_MODEL_MAP[lower]
+    if "qwq-32b" in lower or "qwq_32b" in lower:
+        return DEFAULT_32B_MODEL
+    if "qwen2.5-coder-32b" in lower:
+        return CODING_32B_MODEL
+    return cleaned
+
+
+MODEL_ID = _resolve_model_id(os.environ.get("JIMMY_MODEL_ID", DEFAULT_32B_MODEL))
 IDLE_TIMEOUT_MINUTES = max(5, min(115, int(os.environ.get("JIMMY_IDLE_TIMEOUT_MINUTES", "15"))))
 IDLE_TIMEOUT_SECONDS = IDLE_TIMEOUT_MINUTES * 60
 MAX_RUNTIME_SECONDS = 7200  # Hard 2-hour safety cap
@@ -177,8 +205,8 @@ def verify_dual_t4_gpu() -> str:
 
     if len(gpus) < 2 and total_vram_gb < 26.0 and not ALLOW_SINGLE_GPU:
         raise RuntimeError(
-            f"Insufficient VRAM for 32B uncensored model ({summary}). "
-            "A 32B Q4_K_M model (~19-20 GB weights + 16K context KV cache) requires "
+            f"Insufficient VRAM for Dual-T4 uncensored model ({summary}). "
+            "Qwen3.8-27B / Qwen3-Coder-30B (~17-19 GB weights + 32K context KV cache) requires "
             "'GPU T4 x2' (~30 GB usable VRAM). Switch Kaggle Accelerator to 'GPU T4 x2' "
             "(never 'TPU v5e-8') and re-run."
         )
@@ -187,9 +215,11 @@ def verify_dual_t4_gpu() -> str:
 
 def ensure_not_downgraded_model() -> None:
     lower = MODEL_ID.lower()
-    if any(tag in lower for tag in ("14b", "7b", "8b", "3b", "1.5b")) and "32b" not in lower:
+    if any(tag in lower for tag in ("14b", "7b", "8b", "3b", "1.5b")) and not any(
+        ok in lower for ok in ("27b", "30b", "32b")
+    ):
         raise RuntimeError(
-            f"Refusing to run non-32B model '{MODEL_ID}' on dedicated 32B notebook '{NOTEBOOK_SLUG}'. "
+            f"Refusing to run non-32B model '{MODEL_ID}' on dedicated Dual-T4 notebook '{NOTEBOOK_SLUG}'. "
             f"Use {DEFAULT_32B_MODEL} or {CODING_32B_MODEL} (or keep 14B on jimmy-uncensored-gpu)."
         )
 
@@ -251,11 +281,8 @@ def install_dependencies() -> None:
     log("Installing zstd, curl, wget...")
     run_cmd(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq zstd curl wget"])
 
-    if not shutil.which("ollama"):
-        log("Installing Ollama...")
-        run_cmd(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"])
-    else:
-        log("Ollama already installed.")
+    log("Installing/updating latest Ollama (required for Qwen3.8 architecture)...")
+    run_cmd(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"])
 
     if not shutil.which("cloudflared"):
         log("Installing cloudflared (.deb)...")
@@ -277,10 +304,10 @@ def start_ollama() -> None:
         "OLLAMA_MODELS": "/tmp/ollama_models",
         "OLLAMA_FLASH_ATTENTION": "1",
         "OLLAMA_KV_CACHE_TYPE": "q8_0",
-        "OLLAMA_CONTEXT_LENGTH": "16384",
+        "OLLAMA_CONTEXT_LENGTH": "32768",
     })
     os.makedirs("/tmp/ollama_models", exist_ok=True)
-    log("Starting Ollama server with 16384 ctx, q8_0 KV cache, flash attention, /tmp/ollama_models...")
+    log("Starting Ollama server with 32768 ctx, q8_0 KV cache, flash attention, /tmp/ollama_models...")
     ollama_proc = subprocess.Popen(
         ["ollama", "serve"],
         env=env,
@@ -301,8 +328,8 @@ def start_ollama() -> None:
 
 
 def pull_32b_model() -> list[str]:
-    report_stage("pulling_32b", f"Pulling 32B model {MODEL_ID} (~19-20 GB)...")
-    log(f"Pulling 32B model to /tmp/ollama_models: {MODEL_ID} ...")
+    report_stage("pulling_32b", f"Pulling Dual-T4 model {MODEL_ID} (~17-19 GB)...")
+    log(f"Pulling Dual-T4 model to /tmp/ollama_models: {MODEL_ID} ...")
     proc = subprocess.Popen(
         ["ollama", "pull", MODEL_ID],
         env={**os.environ, "OLLAMA_MODELS": "/tmp/ollama_models"},
@@ -385,7 +412,7 @@ def start_cloudflared() -> str:
 
 def main() -> None:
     try:
-        log(f"Booting dedicated 32B server | notebook={NOTEBOOK_SLUG} | model={MODEL_ID}")
+        log(f"Booting dedicated Dual-T4 server (32K ctx) | notebook={NOTEBOOK_SLUG} | model={MODEL_ID}")
         ensure_not_downgraded_model()
         verify_dual_t4_gpu()
         install_dependencies()
@@ -406,7 +433,7 @@ def main() -> None:
         reg_res = post_webhook("/api/internal/kaggle-register", reg_payload)
         if reg_res.get("stop") is True or reg_res.get("action") == "stop":
             cleanup_and_exit("Superseded by newer GPU run", 0)
-        report_stage("online", f"32B Dual-T4 online at {tunnel_url}/v1")
+        report_stage("online", f"Dual-T4 32K online at {tunnel_url}/v1")
         log(f"ONLINE! Registered {MODEL_ID} at {tunnel_url}/v1 with AskJimmy.")
 
         while True:

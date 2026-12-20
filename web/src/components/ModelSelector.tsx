@@ -26,6 +26,7 @@ const BADGE_LABELS: Record<CapabilityBadge, string> = {
   Audio: 'Reads Audio',
   PDF: 'Reads PDF',
   Code: 'Code',
+  Uncensored: 'Uncensored',
 };
 
 const BADGE_STYLES: Record<CapabilityBadge, string> = {
@@ -35,6 +36,7 @@ const BADGE_STYLES: Record<CapabilityBadge, string> = {
   Audio: 'bg-amber-500/15 text-amber-600 dark:text-amber-300',
   PDF: 'bg-rose-500/15 text-rose-600 dark:text-rose-300',
   Code: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-300',
+  Uncensored: 'bg-orange-500/15 text-orange-600 dark:text-orange-300',
 };
 
 export function ModelSelector({

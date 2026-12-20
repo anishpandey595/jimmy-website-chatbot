@@ -1,4 +1,5 @@
 import {
+  CODING_DUAL_32B_MODEL,
   DEFAULT_DUAL_32B_MODEL,
   DEFAULT_DUAL_32B_SLUG,
   DEFAULT_FAST_14B_MODEL,
@@ -7,6 +8,8 @@ import {
   generateKaggle32bAutoConnectCell,
   generateKaggleGpuScript,
   isDowngradedModelFor32b,
+  isDualT4ModelId,
+  migrateDual32bModelId,
   normalizeKaggleSlug,
   resolveKaggleTierConfig,
   sanitizeKaggleModelId,
@@ -616,12 +619,16 @@ async function verifyGoogleToken(request: Request, env: Env): Promise<VerifiedUs
 async function loadAdminState(env: Env): Promise<StoredAdminState> {
   const stored = await env.JIMMY_KV.get<StoredAdminState>(ADMIN_STATE_KV_KEY, 'json');
   if (!stored) return structuredClone(DEFAULT_ADMIN_STATE);
+  const rawKaggleCfg = {
+    ...DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
+    ...(stored.kaggleConfig || {}),
+  };
   return {
     ...DEFAULT_ADMIN_STATE,
     ...stored,
     kaggleConfig: {
-      ...DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
-      ...(stored.kaggleConfig || {}),
+      ...rawKaggleCfg,
+      dual32bModelId: migrateDual32bModelId(rawKaggleCfg.dual32bModelId),
     },
     models: stored.models && stored.models.length > 0 ? stored.models : DEFAULT_MODELS,
     encryptedKeys: stored.encryptedKeys || {},
@@ -689,16 +696,32 @@ async function getAllowedModelsForUser(
     );
     for (const kid of kaggleIds) {
       if (!baseModels.some((m) => m.id === kid)) {
-        const is32b =
+        const lowerKid = kid.toLowerCase();
+        const isDual =
           runtime.tier === 'uncensored_32b' ||
           runtime.gpuTier === 'dual-t4' ||
-          /32b/i.test(kid);
-        const tierLabel = is32b ? 'Kaggle 32B' : 'Kaggle 14B';
+          isDualT4ModelId(kid);
+        const isQwen38 =
+          kid === DEFAULT_DUAL_32B_MODEL || lowerKid.includes('qwen3.8-abliterated');
+        const isQwen3Coder =
+          kid === CODING_DUAL_32B_MODEL || lowerKid.includes('qwen3-coder-abliterated');
+        const displayName = isQwen38
+          ? 'Qwen 3.8 27B Abliterated (Dual-T4 • 32K)'
+          : isQwen3Coder
+            ? 'Qwen3-Coder 30B-A3B Abliterated (Dual-T4 • 32K)'
+            : `${kid.split('/').pop() || kid} (${isDual ? 'Kaggle Dual-T4' : 'Kaggle 14B'})`;
+        const badges = isQwen38
+          ? ['Reasoning', 'Code', 'Vision', 'Uncensored']
+          : isQwen3Coder
+            ? ['Fast', 'Code', 'Uncensored']
+            : isDual
+              ? ['Reasoning', 'Code', 'Uncensored']
+              : ['Fast', 'Code'];
         baseModels.push({
           id: kid,
-          name: `${kid.split('/').pop() || kid} (${tierLabel})`,
+          name: displayName,
           provider: 'kaggle',
-          badges: is32b ? ['Reasoning', 'Code'] : ['Fast', 'Code'],
+          badges,
           enabled: true,
         });
       }
@@ -1021,7 +1044,7 @@ export default {
           notebookSlug === DEFAULT_DUAL_32B_SLUG ||
           notebookSlug === 'notebookcb51bda80e' ||
           /32b/i.test(notebookSlug) ||
-          /32b/i.test(activeModelId);
+          isDualT4ModelId(activeModelId);
 
         const gpuTier: KaggleAcceleratorTier = isDual32b ? 'dual-t4' : 'single-t4';
         const tier: KaggleTierId = isDual32b ? 'uncensored_32b' : 'fast_14b';
@@ -1052,7 +1075,7 @@ export default {
           supersededRunTokens: boundedSuperseded,
           stage:
             gpuTier === 'dual-t4'
-              ? 'Online (32B Dual-T4)'
+              ? 'Online (Dual-T4 32K)'
               : incomingToken
                 ? 'Online (14B Fast)'
                 : 'Online (Manual Run)',
@@ -1397,11 +1420,13 @@ export default {
               body.kaggleConfig.fast14bModelId || prev.fast14bModelId || DEFAULT_FAST_14B_MODEL
             );
             const dual32bModelId = sanitizeKaggleModelId(
-              body.kaggleConfig.dual32bModelId || prev.dual32bModelId || DEFAULT_DUAL_32B_MODEL
+              migrateDual32bModelId(
+                body.kaggleConfig.dual32bModelId || prev.dual32bModelId || DEFAULT_DUAL_32B_MODEL
+              )
             );
             if (isDowngradedModelFor32b(dual32bModelId)) {
               return jsonResponse(
-                { error: 'The 32B notebook preset cannot be set to a 14B/smaller model.' },
+                { error: 'The Dual-T4 notebook preset cannot be set to a 14B/smaller model.' },
                 400,
                 origin,
                 env
@@ -1913,12 +1938,15 @@ export default {
           );
         }
 
-        let safeModelId =
-          kaggleRuntime.activeModelId ||
-          'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M';
+        let safeModelId = migrateDual32bModelId(
+          kaggleRuntime.activeModelId || DEFAULT_DUAL_32B_MODEL
+        );
         try {
           if (typeof body.modelId === 'string' && body.modelId.trim()) {
-            safeModelId = sanitizeKaggleModelId(body.modelId);
+            const candidate = body.tier === 'fast_14b'
+              ? body.modelId
+              : migrateDual32bModelId(body.modelId);
+            safeModelId = sanitizeKaggleModelId(candidate);
           }
         } catch (err) {
           return jsonResponse(
@@ -1954,7 +1982,7 @@ export default {
         const isDual32b =
           body.tier === 'uncensored_32b' ||
           body.gpuTier === 'dual-t4' ||
-          /32b/i.test(safeModelId) ||
+          isDualT4ModelId(safeModelId) ||
           /32b/i.test(body.notebookSlug || '');
         const manualTier: KaggleTierId = isDual32b ? 'uncensored_32b' : 'fast_14b';
         const manualGpuTier: KaggleAcceleratorTier = isDual32b ? 'dual-t4' : 'single-t4';
@@ -1985,7 +2013,7 @@ export default {
           lastHeartbeat: now,
           lastActivity: now,
           stopRequested: false,
-          stage: isDual32b ? 'Online (Manual 32B)' : 'Online (Manual)',
+          stage: isDual32b ? 'Online (Manual Dual-T4)' : 'Online (Manual)',
           error: undefined,
         };
         await saveKaggleRuntime(env, updated);

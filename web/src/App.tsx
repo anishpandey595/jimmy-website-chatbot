@@ -38,6 +38,7 @@ import {
   detectCreationIntent,
   generateImageArtifact,
 } from './services/multimodal';
+import { stripThinkingForOutput } from './services/thinkingParser';
 import {
   blobToDataUrl,
   fetchCloudTtsWav,
@@ -347,13 +348,14 @@ export function App() {
           },
           onDone: (fullText, reasoning, meta) => {
             setStreamingStatus(null);
+            const cleanFullText = stripThinkingForOutput(fullText) || fullText;
             let pdfArtifact: MessageArtifact | undefined;
-            if (options?.pdfTitle && fullText.trim()) {
+            if (options?.pdfTitle && cleanFullText.trim()) {
               pdfArtifact = {
                 id: `pdf-${generateId()}`,
                 type: 'pdf',
                 title: options.pdfTitle,
-                markdownSource: fullText,
+                markdownSource: cleanFullText,
                 mimeType: 'application/pdf',
                 createdAt: Date.now(),
               };
@@ -377,8 +379,8 @@ export function App() {
               setLastTurnTokens(meta.usage.totalTokens);
             }
             setStreamingMsgId(null);
-            if ((ttsSettings.autoRead || byokSettings.autoSpeak) && fullText) {
-              speakText(assistantMsgId, fullText);
+            if ((ttsSettings.autoRead || byokSettings.autoSpeak) && cleanFullText.trim()) {
+              speakText(assistantMsgId, cleanFullText);
             }
           },
           onError: (err) => {
@@ -772,8 +774,8 @@ export function App() {
                   {kaggleStatus.state === 'online'
                     ? kaggleStatus.gpuTier === 'dual-t4' ||
                       kaggleStatus.acceleratorTier === 'dual-t4' ||
-                      kaggleStatus.activeModel?.includes('32B')
-                      ? 'GPU Online • 32B Dual-T4'
+                      /(?:27b|30b|32b|qwen3\.8|qwen3-coder)/i.test(kaggleStatus.activeModel || '')
+                      ? 'GPU Online • Dual-T4'
                       : 'GPU Online • 14B T4'
                     : kaggleStatus.state === 'starting'
                       ? kaggleStatus.stage || 'GPU Starting'

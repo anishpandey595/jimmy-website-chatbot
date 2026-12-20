@@ -3,8 +3,10 @@ export type KaggleAcceleratorTier = 'single-t4' | 'dual-t4';
 
 export interface KagglePresetModel {
   id: string;
+  key?: string;
   label: string;
   role: 'reasoning' | 'coding' | 'general';
+  badges?: string[];
 }
 
 export interface KaggleNotebookConfig {
@@ -17,12 +19,39 @@ export interface KaggleNotebookConfig {
 
 export const DEFAULT_FAST_14B_SLUG = 'jimmy-uncensored-gpu';
 export const DEFAULT_DUAL_32B_SLUG = 'jimmy-uncensored-32b';
+export const SINGLE_T4_CONTEXT_LENGTH = '16384';
+export const DUAL_T4_CONTEXT_LENGTH = '32768';
 export const DEFAULT_FAST_14B_MODEL =
   'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M';
 export const DEFAULT_DUAL_32B_MODEL =
-  'hf.co/bartowski/huihui-ai_QwQ-32B-abliterated-GGUF:Q4_K_M';
+  'huihui_ai/Qwen3.8-abliterated:27b';
 export const CODING_DUAL_32B_MODEL =
-  'hf.co/bartowski/Qwen2.5-Coder-32B-Instruct-abliterated-GGUF:Q4_K_M';
+  'huihui_ai/qwen3-coder-abliterated:30b';
+
+export const LEGACY_DUAL_32B_MODEL_MAP: Record<string, string> = {
+  'qwen38-27b': DEFAULT_DUAL_32B_MODEL,
+  'qwen3-coder-30b': CODING_DUAL_32B_MODEL,
+  'qwq-32b': DEFAULT_DUAL_32B_MODEL,
+  'qwen2.5-coder-32b': CODING_DUAL_32B_MODEL,
+  'hf.co/bartowski/huihui-ai_qwq-32b-abliterated-gguf:q4_k_m': DEFAULT_DUAL_32B_MODEL,
+  'hf.co/bartowski/qwen2.5-coder-32b-instruct-abliterated-gguf:q4_k_m': CODING_DUAL_32B_MODEL,
+};
+
+export function migrateDual32bModelId(rawModelId: string | undefined): string {
+  const trimmed = (rawModelId || '').trim();
+  if (!trimmed) return DEFAULT_DUAL_32B_MODEL;
+  const lower = trimmed.toLowerCase();
+  if (LEGACY_DUAL_32B_MODEL_MAP[lower]) {
+    return LEGACY_DUAL_32B_MODEL_MAP[lower];
+  }
+  if (lower.includes('qwq-32b') || lower.includes('qwq_32b')) {
+    return DEFAULT_DUAL_32B_MODEL;
+  }
+  if (lower.includes('qwen2.5-coder-32b')) {
+    return CODING_DUAL_32B_MODEL;
+  }
+  return trimmed;
+}
 
 export const DEFAULT_KAGGLE_NOTEBOOK_CONFIG: KaggleNotebookConfig = {
   fast14bSlug: DEFAULT_FAST_14B_SLUG,
@@ -52,14 +81,18 @@ export const VERIFIED_14B_PRESETS: KagglePresetModel[] = [
 
 export const VERIFIED_32B_PRESETS: KagglePresetModel[] = [
   {
+    key: 'qwen38-27b',
     id: DEFAULT_DUAL_32B_MODEL,
-    label: 'QwQ-32B Abliterated (Reasoning / General Uncensored)',
+    label: 'Qwen 3.8 27B Abliterated (Deep Analysis + Coding + Vision)',
     role: 'reasoning',
+    badges: ['Reasoning', 'Code', 'Vision', 'Uncensored'],
   },
   {
+    key: 'qwen3-coder-30b',
     id: CODING_DUAL_32B_MODEL,
-    label: 'Qwen2.5-Coder-32B Abliterated (Coding Uncensored)',
+    label: 'Qwen3-Coder 30B-A3B Abliterated (Fast Pure Coding)',
     role: 'coding',
+    badges: ['Fast', 'Code', 'Uncensored'],
   },
 ];
 
@@ -110,10 +143,23 @@ export function isVerified32bPreset(modelId: string): boolean {
   return VERIFIED_32B_PRESETS.some((p) => p.id === trimmed);
 }
 
+export function isDualT4ModelId(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    VERIFIED_32B_PRESETS.some((p) => p.id.toLowerCase() === lower) ||
+    lower.includes('qwen3.8') ||
+    lower.includes('qwen3-coder') ||
+    lower.includes('qwq-32b') ||
+    lower.includes('qwen2.5-coder-32b') ||
+    /(^|[-_/:\s])(27b|30b|32b)([-_/:\s]|$)/.test(lower)
+  );
+}
+
 export function isDowngradedModelFor32b(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
   if (!lower) return false;
-  if (lower.includes('32b')) return false;
+  if (/(^|[-_/:\s])(27b|30b|32b)([-_/:\s]|$)/.test(lower)) return false;
   return /(^|[-_/:\s])(14b|8b|7b|3b|1\.5b)([-_/:\s]|$)/.test(lower);
 }
 
@@ -155,15 +201,17 @@ export function resolveKaggleTierConfig(input: ResolveKaggleTierInput): Resolved
     : defaultSlug;
 
   const fallbackModel = is32b
-    ? input.config?.dual32bModelId?.trim() || DEFAULT_DUAL_32B_MODEL
+    ? migrateDual32bModelId(input.config?.dual32bModelId)
     : input.config?.fast14bModelId?.trim() || DEFAULT_FAST_14B_MODEL;
 
-  const rawModel = input.modelId?.trim() || fallbackModel;
+  const rawModel = is32b
+    ? migrateDual32bModelId(input.modelId?.trim() || fallbackModel)
+    : input.modelId?.trim() || fallbackModel;
   const modelId = sanitizeKaggleModelId(rawModel);
 
   if (is32b && isDowngradedModelFor32b(modelId)) {
     throw new Error(
-      `Refusing to run non-32B model "${modelId}" on the dedicated 32B tier (${notebookSlug}). Use a 32B model or start the Fast 14B notebook (${fast14bSlug}).`
+      `Refusing to run non-32B model "${modelId}" on the dedicated Dual-T4 tier (${notebookSlug}). Use a Dual-T4 model (27B/30B/32B) or start the Fast 14B notebook (${fast14bSlug}).`
     );
   }
 
@@ -204,12 +252,15 @@ export function generateKaggleGpuScript(config: KaggleScriptConfig): string {
     config.notebookSlug,
     is32b ? DEFAULT_DUAL_32B_SLUG : DEFAULT_FAST_14B_SLUG
   );
-  const safeModelId = sanitizeKaggleModelId(config.modelId);
+  const safeModelId = sanitizeKaggleModelId(
+    is32b ? migrateDual32bModelId(config.modelId) : config.modelId
+  );
   if (is32b && isDowngradedModelFor32b(safeModelId)) {
     throw new Error(
       `Refusing to generate 32B script with non-32B model "${safeModelId}".`
     );
   }
+  const ollamaContextLength = is32b ? DUAL_T4_CONTEXT_LENGTH : SINGLE_T4_CONTEXT_LENGTH;
   const safeIdleMinutes = Math.max(5, Math.min(115, Math.floor(config.idleTimeoutMinutes || 15)));
   const safeWebhookBase = config.webhookBaseUrl.trim().replace(/\/+$/, '');
   const safeRunToken = (config.runToken || '').trim();
@@ -224,7 +275,7 @@ export function generateKaggleGpuScript(config: KaggleScriptConfig): string {
 
   return `#!/usr/bin/env python3
 """
-AskJimmy - Self-Stopping Kaggle GPU Server (${is32b ? '32B Uncensored Dual-T4' : 'Fast 14B'})
+AskJimmy - Self-Stopping Kaggle GPU Server (${is32b ? 'Dual-T4 27B/30B Uncensored • 32K Context' : 'Fast 14B'})
 Notebook slug: ${safeNotebookSlug}
 IMPORTANT: Select Accelerator "GPU T4 x2" + Internet ON.
 DO NOT select "TPU v5e-8" or CPU — Ollama requires NVIDIA CUDA GPUs.
@@ -356,7 +407,7 @@ def verify_nvidia_gpu() -> None:
     log(f"GPU check passed: {summary}")
     if REQUIRE_DUAL_T4 and len(gpus) < 2 and total_gb < 26.0:
         raise RuntimeError(
-            f"32B uncensored requires 'GPU T4 x2' (~30 GB VRAM), detected {summary}. "
+            f"Dual-T4 uncensored preset (27B/30B with 32K context) requires 'GPU T4 x2' (~30 GB VRAM), detected {summary}. "
             "Switch Accelerator to 'GPU T4 x2' (never 'TPU v5e-8') and re-run."
         )
 
@@ -418,8 +469,8 @@ def install_dependencies() -> None:
     log("Installing zstd, curl, wget...")
     run_cmd(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq zstd curl wget"])
 
-    if not shutil.which("ollama"):
-        log("Installing Ollama...")
+    if ${is32b ? 'True' : 'not shutil.which("ollama")'}:
+        log(${JSON.stringify(is32b ? 'Installing/updating latest Ollama (required for Qwen3.8 architecture)...' : 'Installing Ollama...')})
         run_cmd(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"])
     else:
         log("Ollama already installed.")
@@ -444,10 +495,10 @@ def start_ollama() -> None:
         "OLLAMA_MODELS": "/tmp/ollama_models",
         "OLLAMA_FLASH_ATTENTION": "1",
         "OLLAMA_KV_CACHE_TYPE": "q8_0",
-        "OLLAMA_CONTEXT_LENGTH": "16384",
+        "OLLAMA_CONTEXT_LENGTH": ${JSON.stringify(ollamaContextLength)},
     })
     os.makedirs("/tmp/ollama_models", exist_ok=True)
-    log("Starting Ollama server (16384 ctx, q8_0 KV, flash attention, /tmp/ollama_models)...")
+    log("Starting Ollama server (${ollamaContextLength} ctx, q8_0 KV, flash attention, /tmp/ollama_models)...")
     ollama_proc = subprocess.Popen(
         ["ollama", "serve"],
         env=env,
