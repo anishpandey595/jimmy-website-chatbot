@@ -15,3 +15,6 @@ dist/
 kaggle.json
 *.key
 *.pem
+
+*.tsbuildinfo
+.env.local

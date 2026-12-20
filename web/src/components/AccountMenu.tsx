@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+﻿import { useEffect, useRef, useState } from 'react';
 import { Cloud, CloudDownload, LogOut, RefreshCw, Settings, User } from 'lucide-react';
 import type { SyncStatus } from '../hooks/useAppState';
 import type { UserProfile } from '../types';
@@ -53,7 +53,7 @@ export function AccountMenu({
         className="flex h-9 w-9 items-center justify-center overflow-hidden rounded-full border border-[#E3E3E3] bg-[#F0F4F9] text-[#1F1F1F] transition-transform hover:scale-105 dark:border-[#3C4043] dark:bg-[#1E1F20] dark:text-[#E3E3E3]"
       >
         {isGoogle && profile.picture ? (
-          <img src={profile.picture} alt={profile.name} className="h-full w-full object-cover" />
+          <img src={profile.picture} referrerPolicy="no-referrer" alt={profile.name} className="h-full w-full object-cover" />
         ) : isGoogle ? (
           <span className="text-xs font-semibold text-[#0B57D0] dark:text-[#A8C7FA]">
             {profile.name.charAt(0).toUpperCase()}
@@ -69,7 +69,7 @@ export function AccountMenu({
           <div className="mb-3 flex items-center gap-3 border-b border-[#E3E3E3] pb-3 dark:border-[#3C4043]">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#E8F0FE] text-[#0B57D0] dark:bg-[#282A2C] dark:text-[#A8C7FA]">
               {isGoogle && profile.picture ? (
-                <img src={profile.picture} alt={profile.name} className="h-full w-full object-cover" />
+                <img src={profile.picture} referrerPolicy="no-referrer" alt={profile.name} className="h-full w-full object-cover" />
               ) : (
                 <User className="h-5 w-5" />
               )}

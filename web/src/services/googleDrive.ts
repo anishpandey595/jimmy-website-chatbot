@@ -1,6 +1,7 @@
 import {
   DEFAULT_BYOK_SETTINGS,
   GOOGLE_CLIENT_ID,
+  type ByokSettings,
   type DriveBackupPayload,
   type UserProfile,
 } from '../types';
@@ -443,7 +444,19 @@ function sanitizeTombstones(
   return out;
 }
 
-function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload {
+export function sanitizeByokSettingsForBackup(
+  byok?: Partial<ByokSettings>
+): ByokSettings {
+  return {
+    ...DEFAULT_BYOK_SETTINGS,
+    ...(byok || {}),
+    keys: { ...DEFAULT_BYOK_SETTINGS.keys },
+    kaggleTunnelApiKey: '',
+    kaggleModels: Array.isArray(byok?.kaggleModels) ? byok.kaggleModels : [],
+  };
+}
+
+export function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload {
   const now = Date.now();
   return {
     version: payload.version || 2,
@@ -470,7 +483,7 @@ function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload 
           ...(f.updatedAt ? { updatedAt: f.updatedAt } : {}),
         }))
       : [],
-    byokSettings: payload.byokSettings || DEFAULT_BYOK_SETTINGS,
+    byokSettings: sanitizeByokSettingsForBackup(payload.byokSettings),
     deletedChatIds: sanitizeTombstones(payload.deletedChatIds, now),
     deletedFolderIds: sanitizeTombstones(payload.deletedFolderIds, now),
   };
@@ -713,15 +726,17 @@ export function mergeDriveBackups(
     }))
     .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0));
 
-  const remoteKeys = cleanRemote.byokSettings?.keys;
-  const localKeys = cleanLocal.byokSettings.keys;
+  // Never restore or upload API keys via Drive; preserve only local keys for in-app state.
+  const localKeys = local.byokSettings?.keys;
   const mergedKeys = {
-    gemini: localKeys.gemini || remoteKeys?.gemini || '',
-    groq: localKeys.groq || remoteKeys?.groq || '',
-    nvidia: localKeys.nvidia || remoteKeys?.nvidia || '',
-    grok: localKeys.grok || remoteKeys?.grok || '',
-    openrouter: localKeys.openrouter || remoteKeys?.openrouter || '',
+    gemini: localKeys?.gemini || '',
+    groq: localKeys?.groq || '',
+    nvidia: localKeys?.nvidia || '',
+    grok: localKeys?.grok || '',
+    openrouter: localKeys?.openrouter || '',
   };
+  const localTunnelKey =
+    local.byokSettings?.kaggleTunnelApiKey ?? DEFAULT_BYOK_SETTINGS.kaggleTunnelApiKey;
 
   const kaggleMap = new Map(
     (cleanRemote.byokSettings?.kaggleModels || []).map((m) => [m.id, m])
@@ -735,9 +750,10 @@ export function mergeDriveBackups(
     ? { ...DEFAULT_BYOK_SETTINGS, ...cleanRemote.byokSettings }
     : { ...DEFAULT_BYOK_SETTINGS, ...cleanRemote.byokSettings, ...cleanLocal.byokSettings };
 
-  const mergedByok = {
+  const mergedByok: ByokSettings = {
     ...basePrefs,
     keys: mergedKeys,
+    kaggleTunnelApiKey: localTunnelKey,
     kaggleModels: Array.from(kaggleMap.values()),
   };
 
@@ -751,7 +767,15 @@ export function mergeDriveBackups(
     deletedFolderIds: sanitizeTombstones(deletedFolderIds, now),
   };
 
+  const remoteHadSecrets =
+    Boolean(
+      remote.byokSettings?.kaggleTunnelApiKey &&
+        remote.byokSettings.kaggleTunnelApiKey !== 'ollama'
+    ) ||
+    Object.values(remote.byokSettings?.keys || {}).some((v) => Boolean(v && v.trim()));
+
   const needsUpload =
+    remoteHadSecrets ||
     computePayloadContentHash(merged) !== computePayloadContentHash(cleanRemote);
 
   return { merged, needsUpload };

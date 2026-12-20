@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+﻿import { useEffect, useState } from 'react';
 import { Check, Cloud, Eye, EyeOff, HelpCircle, KeyRound, RefreshCw, Save, Server, Trash2, X } from 'lucide-react';
 import { fetchByokKaggleModels } from '../services/ai';
 import type { ByokSettings, ThemeMode } from '../types';
@@ -134,7 +134,7 @@ export function ByokSettingsModal({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-medium">
                 <KeyRound className="h-4 w-4 text-[#0B57D0] dark:text-[#A8C7FA]" />
-                <span>Personal Provider Keys (Browser + Drive Only)</span>
+                <span>Personal Provider Keys (Browser Only — Never Uploaded to Drive)</span>
               </div>
               <button
                 type="button"
@@ -366,7 +366,7 @@ export function ByokSettingsModal({
                   {savedBadge && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                       <Check className="h-3.5 w-3.5" />
-                      <span>Saved ✓</span>
+                      <span>Saved âœ“</span>
                     </span>
                   )}
                   <button
