@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, Clock, Gauge } from 'lucide-react';
+import { groupModelsForSelector } from '../services/modelGrouping';
 import type {
   CapabilityBadge,
   ModelDefinition,
@@ -17,16 +18,6 @@ interface ModelSelectorProps {
   lastTurnTokens?: number;
   isByokMode?: boolean;
 }
-
-const PROVIDER_LABELS: Record<ProviderId, string> = {
-  gemini: 'Google Gemini',
-  groq: 'Groq',
-  nvidia: 'NVIDIA NIM',
-  grok: 'xAI Grok',
-  kaggle: 'Kaggle GPU',
-  openrouter: 'OpenRouter',
-  custom: 'Custom Endpoint',
-};
 
 const PROVIDER_DOT: Record<ProviderId, string> = {
   gemini: 'bg-indigo-400',
@@ -95,22 +86,7 @@ export function ModelSelector({
     return () => document.removeEventListener('mousedown', onClickOutside);
   }, []);
 
-  const providerOrder: ProviderId[] = [
-    'gemini',
-    'groq',
-    'nvidia',
-    'grok',
-    'kaggle',
-    'openrouter',
-    'custom',
-  ];
-  const grouped = providerOrder
-    .map((pid) => ({
-      provider: pid,
-      label: pid === 'custom' && customProviderLabel ? customProviderLabel : PROVIDER_LABELS[pid],
-      items: enabledModels.filter((m) => m.provider === pid),
-    }))
-    .filter((g) => g.items.length > 0);
+  const grouped = groupModelsForSelector(enabledModels, customProviderLabel);
 
   const isLive = usageSnapshot?.liveHeaders?.source === 'live';
   const limitReqs =
@@ -149,9 +125,13 @@ export function ModelSelector({
       {open && (
         <div className="jimmy-scroll absolute left-0 z-40 mt-2 max-h-[72dvh] w-[300px] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 shadow-xl sm:w-[340px]">
           {grouped.map((group) => (
-            <div key={group.provider} className="mb-2 last:mb-0">
+            <div key={group.key} className="mb-2 last:mb-0">
               <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
-                <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[group.provider]}`} />
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    group.isPersonalKaggle ? 'bg-emerald-400' : PROVIDER_DOT[group.provider]
+                  }`}
+                />
                 <span>{group.label}</span>
               </div>
               <div className="space-y-0.5">
@@ -159,7 +139,7 @@ export function ModelSelector({
                   const isSelected = model.id === activeModel?.id;
                   return (
                     <button
-                      key={model.id}
+                      key={`${group.key}:${model.id}`}
                       type="button"
                       onClick={() => {
                         onSelectModel(model.id);

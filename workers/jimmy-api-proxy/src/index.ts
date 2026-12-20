@@ -20,6 +20,28 @@ import {
 import { handleAuthRoute } from './auth';
 import { handleTtsRequest } from './tts';
 import { handleGenerateImageRequest } from './media';
+import {
+  DELEGATED_ADMINS_KV_KEY,
+  isAdminRole,
+  normalizeEmail,
+  resolveUserRole,
+  upsertDirectoryEntry,
+  USERS_DIRECTORY_KV_KEY,
+  validateDelegatedAdminChange,
+  type DirectoryUserRecord,
+  type UserRole,
+} from './accessControl';
+import {
+  generateUserKaggleAutoConnectCell,
+  generateUserPairingToken,
+  isValidUserPairingTokenFormat,
+  resolveUserKaggleModelConfig,
+  USER_KAGGLE_HEADER,
+  USER_KAGGLE_PRESETS,
+  USER_KAGGLE_SESSION_TTL_SEC,
+  validateUserKaggleTunnelUrl,
+  type UserKaggleConnectionRecord,
+} from './userKaggle';
 
 export interface Env {
   JIMMY_KV: KVNamespace;
@@ -679,16 +701,33 @@ async function resolveProviderKey(
   return '';
 }
 
-function isAdminUser(user: VerifiedUser, env: Env): boolean {
-  const adminEmail = (env.ADMIN_EMAIL || 'anishpandey595@gmail.com').toLowerCase().trim();
-  return user.email.toLowerCase() === adminEmail;
+function getSuperAdminEmail(env: Env): string {
+  return normalizeEmail(env.ADMIN_EMAIL || 'anishpandey595@gmail.com');
+}
+
+async function loadDelegatedAdmins(env: Env): Promise<string[]> {
+  const stored = await env.JIMMY_KV.get<string[]>(DELEGATED_ADMINS_KV_KEY, 'json');
+  if (!Array.isArray(stored)) return [];
+  const superEmail = getSuperAdminEmail(env);
+  return Array.from(
+    new Set(stored.map((e) => normalizeEmail(e)).filter((e) => e && e !== superEmail))
+  );
+}
+
+function isAdminUser(user: VerifiedUser, env: Env, delegatedAdmins: readonly string[] = []): boolean {
+  return isAdminRole(resolveUserRole(user.email, getSuperAdminEmail(env), delegatedAdmins));
+}
+
+async function getUserOwnerKey(email: string): Promise<string> {
+  return sha256Hex(`user_kaggle_owner:${normalizeEmail(email)}`);
 }
 
 async function getAllowedModelsForUser(
   user: VerifiedUser,
   state: StoredAdminState,
   env: Env,
-  runtime?: KaggleRuntimeInfo
+  runtime?: KaggleRuntimeInfo,
+  userRole?: UserRole
 ): Promise<{ approved: boolean; dailyLimit: number; models: ModelInfo[] }> {
   const [geminiKey, groqKey, nvidiaKey, grokKey] = await Promise.all([
     resolveProviderKey('gemini', state, env),
@@ -752,7 +791,8 @@ async function getAllowedModelsForUser(
   const enabledModels = baseModels.filter(
     (m) => m.enabled && configuredProviders.has(m.provider)
   );
-  if (isAdminUser(user, env)) {
+  const effectiveIsAdmin = userRole ? isAdminRole(userRole) : isAdminUser(user, env);
+  if (effectiveIsAdmin) {
     return { approved: true, dailyLimit: 10000, models: enabledModels };
   }
   const rule = state.approvedUsers[user.email.toLowerCase()];
@@ -1306,32 +1346,133 @@ export default {
       return jsonResponse({ error: 'Internal endpoint not found.' }, 404, origin, env);
     }
 
+    // Per-User Kaggle Auto-Connect registration endpoints (authenticated strictly by per-user X-User-Kaggle-Token)
+    // ZERO periodic heartbeats — register ONCE on startup, unregister ONCE on exit (max 2 KV writes/session).
+    if (
+      (url.pathname === '/api/user/kaggle/register' ||
+        url.pathname === '/api/user/kaggle/unregister') &&
+      request.method === 'POST'
+    ) {
+      const pairingToken = (request.headers.get(USER_KAGGLE_HEADER) || '').trim();
+      if (!isValidUserPairingTokenFormat(pairingToken)) {
+        return jsonResponse(
+          { error: 'Unauthorized: Valid X-User-Kaggle-Token header required.' },
+          401,
+          origin,
+          env
+        );
+      }
+      const tokenHash = await sha256Hex(pairingToken);
+      const tokenRecord = await env.JIMMY_KV.get<{ ownerKey: string; email: string }>(
+        `user_kaggle_token:${tokenHash}`,
+        'json'
+      );
+      if (!tokenRecord?.ownerKey) {
+        return jsonResponse(
+          { error: 'Unauthorized: Invalid or revoked pairing token.' },
+          401,
+          origin,
+          env
+        );
+      }
+
+      if (url.pathname === '/api/user/kaggle/unregister') {
+        await env.JIMMY_KV.delete(`user_kaggle:${tokenRecord.ownerKey}`);
+        return jsonResponse({ ok: true, connected: false }, 200, origin, env);
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        tunnelUrl?: string;
+        activeModel?: string;
+        models?: string[];
+      };
+      let safeTunnel = '';
+      try {
+        safeTunnel = validateUserKaggleTunnelUrl(body.tunnelUrl || '');
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Invalid tunnel URL.' },
+          400,
+          origin,
+          env
+        );
+      }
+      const rawModels = Array.isArray(body.models)
+        ? body.models.map((m) => String(m).trim()).filter(Boolean).slice(0, 20)
+        : [];
+      const activeModel =
+        (typeof body.activeModel === 'string' && body.activeModel.trim()) || rawModels[0] || '';
+      const models =
+        activeModel && !rawModels.includes(activeModel) ? [activeModel, ...rawModels] : rawModels;
+
+      const record: UserKaggleConnectionRecord = {
+        tunnelUrl: safeTunnel,
+        models,
+        activeModel,
+        updatedAt: Date.now(),
+      };
+      await env.JIMMY_KV.put(`user_kaggle:${tokenRecord.ownerKey}`, JSON.stringify(record), {
+        expirationTtl: USER_KAGGLE_SESSION_TTL_SEC,
+      });
+      return jsonResponse({ ok: true, connected: true, ...record }, 200, origin, env);
+    }
+
     const user = await verifyGoogleToken(request, env);
     if (!user) {
       return jsonResponse({ error: 'Unauthorized: Valid Google Bearer token required.' }, 401, origin, env);
     }
 
-    const admin = isAdminUser(user, env);
-    const [state, kaggleRuntime] = await Promise.all([
+    const [state, kaggleRuntime, delegatedAdmins] = await Promise.all([
       loadAdminState(env),
       loadKaggleRuntime(env),
+      loadDelegatedAdmins(env),
     ]);
+    const superAdminEmail = getSuperAdminEmail(env);
+    const userRole = resolveUserRole(user.email, superAdminEmail, delegatedAdmins);
+    const admin = isAdminRole(userRole);
+    const isSuperAdmin = userRole === 'super_admin';
 
-    // GET /api/me
+    // GET /api/me — Open auto-login for any valid Google user (KV-write-throttled directory)
     if (url.pathname === '/api/me' && request.method === 'GET') {
-      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime);
+      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime, userRole);
       const { day } = getPeriodKeys();
       const userDay = await readBucket(env, `usage:user:${user.email}:day:${day}`);
       const resolvedDefault =
         access.models.find((m) => m.id === state.defaultModelId)?.id ||
         access.models[0]?.id ||
         '';
+
+      // Lazily upsert into users:directory ONLY if brand-new, >24h stale, or missing name/picture
+      ctx.waitUntil(
+        (async () => {
+          try {
+            const existingDir =
+              (await env.JIMMY_KV.get<Record<string, DirectoryUserRecord>>(
+                USERS_DIRECTORY_KV_KEY,
+                'json'
+              )) || {};
+            const { next, changed } = upsertDirectoryEntry(
+              existingDir,
+              { email: user.email, name: user.name, picture: user.picture || undefined },
+              Date.now()
+            );
+            if (changed) {
+              await env.JIMMY_KV.put(USERS_DIRECTORY_KV_KEY, JSON.stringify(next));
+            }
+          } catch {
+            // Non-fatal directory update
+          }
+        })()
+      );
+
       return jsonResponse(
         {
           email: user.email,
           name: user.name,
           picture: user.picture || undefined,
-          role: admin ? 'admin' : 'user',
+          role: userRole,
+          isAdmin: admin,
+          isSuperAdmin,
           approved: access.approved,
           dailyLimit: access.dailyLimit,
           usedToday: userDay.requests,
@@ -1345,9 +1486,162 @@ export default {
       );
     }
 
+    // Per-User Personal Kaggle GPU Management (strictly isolated per authenticated Google user)
+    if (url.pathname.startsWith('/api/user/kaggle/')) {
+      const ownerKey = await getUserOwnerKey(user.email);
+      const connKey = `user_kaggle:${ownerKey}`;
+      const ownerTokKey = `user_kaggle_owner_tok:${ownerKey}`;
+
+      if (url.pathname === '/api/user/kaggle/status' && request.method === 'GET') {
+        const [conn, tokMeta] = await Promise.all([
+          env.JIMMY_KV.get<UserKaggleConnectionRecord>(connKey, 'json'),
+          env.JIMMY_KV.get<{ tokenHash: string; tokenEnc?: string; createdAt: number }>(
+            ownerTokKey,
+            'json'
+          ),
+        ]);
+        return jsonResponse(
+          {
+            connected: Boolean(conn?.tunnelUrl),
+            tunnelUrl: conn?.tunnelUrl || '',
+            models: conn?.models || [],
+            activeModel: conn?.activeModel || '',
+            updatedAt: conn?.updatedAt || null,
+            hasPairingToken: Boolean(tokMeta?.tokenHash),
+            presets: USER_KAGGLE_PRESETS,
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      if (url.pathname === '/api/user/kaggle/connection' && request.method === 'DELETE') {
+        await env.JIMMY_KV.delete(connKey);
+        return jsonResponse({ ok: true, connected: false }, 200, origin, env);
+      }
+
+      if (url.pathname === '/api/user/kaggle/token/rotate' && request.method === 'POST') {
+        const prevMeta = await env.JIMMY_KV.get<{ tokenHash: string }>(ownerTokKey, 'json');
+        if (prevMeta?.tokenHash) {
+          await env.JIMMY_KV.delete(`user_kaggle_token:${prevMeta.tokenHash}`);
+        }
+        await env.JIMMY_KV.delete(connKey);
+
+        const nextToken = generateUserPairingToken();
+        const nextHash = await sha256Hex(nextToken);
+        const tokenEnc = env.ENCRYPTION_KEY ? await encryptSecret(nextToken, env) : undefined;
+        await Promise.all([
+          env.JIMMY_KV.put(
+            `user_kaggle_token:${nextHash}`,
+            JSON.stringify({ ownerKey, email: user.email, createdAt: Date.now() })
+          ),
+          env.JIMMY_KV.put(
+            ownerTokKey,
+            JSON.stringify({ tokenHash: nextHash, tokenEnc, createdAt: Date.now() })
+          ),
+        ]);
+        return jsonResponse(
+          {
+            ok: true,
+            rotated: true,
+            connected: false,
+            hasPairingToken: true,
+            tokenHint: `${nextToken.slice(0, 11)}…${nextToken.slice(-4)}`,
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      if (url.pathname === '/api/user/kaggle/cell' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          presetId?: string;
+          customModelId?: string;
+          regenerateToken?: boolean;
+        };
+        let modelCfg;
+        try {
+          modelCfg = resolveUserKaggleModelConfig({
+            presetId: body.presetId,
+            customModelId: body.customModelId,
+          });
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Invalid model configuration.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        const prevMeta = await env.JIMMY_KV.get<{
+          tokenHash: string;
+          tokenEnc?: string;
+          createdAt: number;
+        }>(ownerTokKey, 'json');
+
+        let pairingToken = '';
+        let tokenRotated = false;
+        if (!body.regenerateToken && prevMeta?.tokenEnc && env.ENCRYPTION_KEY) {
+          pairingToken = await decryptSecret(prevMeta.tokenEnc, env);
+        }
+        if (!pairingToken) {
+          if (prevMeta?.tokenHash) {
+            await env.JIMMY_KV.delete(`user_kaggle_token:${prevMeta.tokenHash}`);
+          }
+          if (body.regenerateToken) {
+            await env.JIMMY_KV.delete(connKey);
+          }
+          pairingToken = generateUserPairingToken();
+          const tokenHash = await sha256Hex(pairingToken);
+          const tokenEnc = env.ENCRYPTION_KEY ? await encryptSecret(pairingToken, env) : undefined;
+          await Promise.all([
+            env.JIMMY_KV.put(
+              `user_kaggle_token:${tokenHash}`,
+              JSON.stringify({ ownerKey, email: user.email, createdAt: Date.now() })
+            ),
+            env.JIMMY_KV.put(
+              ownerTokKey,
+              JSON.stringify({ tokenHash, tokenEnc, createdAt: Date.now() })
+            ),
+          ]);
+          tokenRotated = true;
+        }
+
+        const script = generateUserKaggleAutoConnectCell({
+          webhookBaseUrl: url.origin,
+          pairingToken,
+          modelId: modelCfg.modelId,
+          contextLength: modelCfg.contextLength,
+          requireDualT4: modelCfg.requireDualT4,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            presetId: modelCfg.presetId,
+            modelId: modelCfg.modelId,
+            label: modelCfg.label,
+            contextLength: modelCfg.contextLength,
+            requireDualT4: modelCfg.requireDualT4,
+            tokenRotated,
+            tokenHint: `${pairingToken.slice(0, 11)}…${pairingToken.slice(-4)}`,
+            script,
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      return jsonResponse({ error: 'User Kaggle endpoint not found.' }, 404, origin, env);
+    }
+
     // GET /api/usage
     if (url.pathname === '/api/usage' && request.method === 'GET') {
-      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime);
+      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime, userRole);
       const activeProviders = Array.from(new Set(access.models.map((m) => m.provider)));
       const snapshots = await Promise.all(
         activeProviders.map((p) => buildUsageSnapshot(user.email, p, state, env))
@@ -1363,6 +1657,91 @@ export default {
     if (url.pathname.startsWith('/api/admin/')) {
       if (!admin) {
         return jsonResponse({ error: 'Forbidden: Admin access only.' }, 403, origin, env);
+      }
+
+      // Super-Admin-Only Role Delegation Endpoints (delegated admins receive HTTP 403)
+      if (url.pathname === '/api/admin/users' && request.method === 'GET') {
+        if (!isSuperAdmin) {
+          return jsonResponse(
+            { error: 'Forbidden: Only the Super Admin can manage admin roles.' },
+            403,
+            origin,
+            env
+          );
+        }
+        const directory =
+          (await env.JIMMY_KV.get<Record<string, DirectoryUserRecord>>(
+            USERS_DIRECTORY_KV_KEY,
+            'json'
+          )) || {};
+        const allEmails = new Set<string>([
+          superAdminEmail,
+          ...delegatedAdmins,
+          ...Object.keys(directory),
+        ]);
+        const users = Array.from(allEmails)
+          .map((email) => {
+            const entry = directory[email];
+            const role = resolveUserRole(email, superAdminEmail, delegatedAdmins);
+            return {
+              email,
+              name: entry?.name || email.split('@')[0] || email,
+              picture: entry?.picture || undefined,
+              role,
+              firstSeenAt: entry?.firstSeenAt || null,
+              lastSeenAt: entry?.lastSeenAt || null,
+            };
+          })
+          .sort((a, b) => {
+            const rank = (r: UserRole) => (r === 'super_admin' ? 0 : r === 'admin' ? 1 : 2);
+            const rd = rank(a.role) - rank(b.role);
+            if (rd !== 0) return rd;
+            return (b.lastSeenAt || 0) - (a.lastSeenAt || 0);
+          });
+
+        return jsonResponse(
+          {
+            superAdminEmail,
+            delegatedAdmins,
+            users,
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      if (
+        (url.pathname === '/api/admin/roles/grant' || url.pathname === '/api/admin/roles/revoke') &&
+        request.method === 'POST'
+      ) {
+        const body = (await request.json().catch(() => ({}))) as { email?: string };
+        const action = url.pathname.endsWith('/grant') ? 'grant' : 'revoke';
+        const res = validateDelegatedAdminChange({
+          action,
+          actorRole: userRole,
+          targetEmail: body.email || '',
+          superAdminEmail,
+          currentDelegated: delegatedAdmins,
+        });
+        if (!res.ok) {
+          return jsonResponse({ error: res.error }, res.status, origin, env);
+        }
+        if (res.changed) {
+          await env.JIMMY_KV.put(DELEGATED_ADMINS_KV_KEY, JSON.stringify(res.nextDelegated));
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            action,
+            email: res.normalizedTarget,
+            delegatedAdmins: res.nextDelegated,
+            changed: res.changed,
+          },
+          200,
+          origin,
+          env
+        );
       }
 
       if (url.pathname === '/api/admin/config' && request.method === 'GET') {
@@ -2049,7 +2428,7 @@ export default {
 
     // POST /api/chat — Hardened Streaming Proxy with Live Usage & Rate-Limit Tracking
     if (url.pathname === '/api/chat' && request.method === 'POST') {
-      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime);
+      const access = await getAllowedModelsForUser(user, state, env, kaggleRuntime, userRole);
       if (!access.approved) {
         return jsonResponse(
           { error: 'Your account is not on the approved list. Use "My API Keys (BYOK)" mode.' },

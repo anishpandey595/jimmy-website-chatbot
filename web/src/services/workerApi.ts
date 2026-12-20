@@ -1,6 +1,7 @@
 import {
   GOOGLE_CLIENT_ID,
   WORKER_URL,
+  type AdminUsersResponse,
   type ApprovedUserRule,
   type KaggleAcceleratorTier,
   type KaggleAutoConnectCellResponse,
@@ -11,6 +12,8 @@ import {
   type ProviderCapConfig,
   type ProviderId,
   type UsageResponse,
+  type UserKaggleCellResponse,
+  type UserKaggleStatusResponse,
   type WorkerAdminConfigResponse,
   type WorkerMeResponse,
 } from '../types';
@@ -219,4 +222,96 @@ export async function connectManualKaggleTunnel(
     throw new Error((err as { error?: string }).error || `Manual connect failed (${res.status})`);
   }
   return (await res.json()) as KaggleGpuStatusResponse;
+}
+
+// ---------------- Super-Admin Role Delegation ----------------
+
+export async function fetchAdminUsers(token: string): Promise<AdminUsersResponse> {
+  const res = await workerFetch('/api/admin/users', token);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to load users (${res.status})`);
+  }
+  return (await res.json()) as AdminUsersResponse;
+}
+
+export async function grantAdminRole(
+  token: string,
+  email: string
+): Promise<{ ok: boolean; delegatedAdmins: string[] }> {
+  const res = await workerFetch('/api/admin/roles/grant', token, {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to grant admin (${res.status})`);
+  }
+  return (await res.json()) as { ok: boolean; delegatedAdmins: string[] };
+}
+
+export async function revokeAdminRole(
+  token: string,
+  email: string
+): Promise<{ ok: boolean; delegatedAdmins: string[] }> {
+  const res = await workerFetch('/api/admin/roles/revoke', token, {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to revoke admin (${res.status})`);
+  }
+  return (await res.json()) as { ok: boolean; delegatedAdmins: string[] };
+}
+
+// ---------------- Per-User Personal Kaggle GPU Auto-Connect ----------------
+
+export async function fetchUserKaggleStatus(
+  token: string
+): Promise<UserKaggleStatusResponse> {
+  const res = await workerFetch('/api/user/kaggle/status', token);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to load Kaggle status (${res.status})`);
+  }
+  return (await res.json()) as UserKaggleStatusResponse;
+}
+
+export async function generateUserKaggleCell(
+  token: string,
+  payload: { presetId?: string; customModelId?: string; regenerateToken?: boolean }
+): Promise<UserKaggleCellResponse> {
+  const res = await workerFetch('/api/user/kaggle/cell', token, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to generate cell (${res.status})`);
+  }
+  return (await res.json()) as UserKaggleCellResponse;
+}
+
+export async function rotateUserKaggleToken(
+  token: string
+): Promise<{ ok: boolean; tokenHint: string }> {
+  const res = await workerFetch('/api/user/kaggle/token/rotate', token, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to rotate token (${res.status})`);
+  }
+  return (await res.json()) as { ok: boolean; tokenHint: string };
+}
+
+export async function disconnectUserKaggle(token: string): Promise<void> {
+  const res = await workerFetch('/api/user/kaggle/connection', token, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Failed to disconnect (${res.status})`);
+  }
 }

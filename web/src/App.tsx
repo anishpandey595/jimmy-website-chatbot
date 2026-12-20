@@ -69,6 +69,8 @@ export function App() {
     setActiveChatId,
     googleToken,
     workerUser,
+    userKaggleStatus,
+    refreshUserKaggleStatus,
     availableModels,
     byokSettings,
     setByokSettings,
@@ -105,7 +107,14 @@ export function App() {
 
   const { theme, setTheme, resolvedDark, toggleTheme } = useTheme();
 
-  const isAdmin = workerUser?.role === 'admin';
+  const isSuperAdmin = Boolean(
+    workerUser?.isSuperAdmin || workerUser?.role === 'super_admin'
+  );
+  const isAdmin = Boolean(
+    workerUser?.isAdmin ||
+      workerUser?.role === 'super_admin' ||
+      workerUser?.role === 'admin'
+  );
   const isApproved = Boolean(workerUser?.approved);
 
   const [sidebarDesktopOpen, setSidebarDesktopOpen] = useState(true);
@@ -426,7 +435,8 @@ export function App() {
             }));
             setStreamingMsgId(null);
           },
-        }
+        },
+        activeModel.source === 'user_kaggle' ? userKaggleStatus?.tunnelUrl || null : null
       );
     },
     [
@@ -970,6 +980,7 @@ export function App() {
         initialTab={profileHubTab}
         onClose={() => setProfileHubOpen(false)}
         profile={userProfile}
+        googleToken={googleToken}
         authSyncStatus={authSyncStatus}
         syncError={syncError}
         lastSyncedAt={lastSyncedAt}
@@ -977,6 +988,8 @@ export function App() {
         isApprovedUser={isApproved}
         settings={byokSettings}
         onUpdateSettings={setByokSettings}
+        userKaggleStatus={userKaggleStatus}
+        onRefreshUserKaggleStatus={() => refreshUserKaggleStatus(undefined, true)}
         ttsSettings={ttsSettings}
         onUpdateTtsSettings={handleUpdateTtsSettings}
         activeTtsEngine={activeTtsEngine}
@@ -1002,6 +1015,7 @@ export function App() {
           }}
           googleToken={googleToken}
           isAdmin={isAdmin}
+          isSuperAdmin={isSuperAdmin}
           serverAuthEnabled={serverAuthEnabled}
           onConfigSaved={() => void refreshWorkerUser()}
         />

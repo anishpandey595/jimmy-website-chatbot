@@ -88,13 +88,15 @@ export interface ChatSession {
   pinned?: boolean;
 }
 
+export type UserRole = 'super_admin' | 'admin' | 'user';
+
 export interface ModelDefinition {
   id: string;
   name: string;
   provider: ProviderId;
   badges: CapabilityBadge[];
   enabled: boolean;
-  source?: 'admin' | 'byok';
+  source?: 'admin' | 'byok' | 'user_kaggle';
 }
 
 export interface UserProfile {
@@ -108,13 +110,63 @@ export interface WorkerMeResponse {
   email: string;
   name: string;
   picture?: string;
-  role: 'admin' | 'user';
+  role: UserRole;
+  isAdmin?: boolean;
+  isSuperAdmin?: boolean;
   approved: boolean;
   dailyLimit: number;
   usedToday: number;
   models: ModelDefinition[];
   defaultModelId: string;
   globalSystemPrompt: string;
+}
+
+export interface DirectoryUser {
+  email: string;
+  name: string;
+  picture?: string;
+  role: UserRole;
+  firstSeenAt: number | null;
+  lastSeenAt: number | null;
+}
+
+export interface AdminUsersResponse {
+  superAdminEmail: string;
+  delegatedAdmins: string[];
+  users: DirectoryUser[];
+}
+
+export interface UserKagglePreset {
+  id: string;
+  modelId: string;
+  label: string;
+  summary: string;
+  contextLength: string;
+  accelerator: 'GPU T4 x2' | 'GPU T4';
+  requireDualT4: boolean;
+  badges: CapabilityBadge[];
+}
+
+export interface UserKaggleStatusResponse {
+  connected: boolean;
+  tunnelUrl: string;
+  models: string[];
+  activeModel: string;
+  updatedAt: number | null;
+  hasPairingToken: boolean;
+  presets: UserKagglePreset[];
+}
+
+export interface UserKaggleCellResponse {
+  ok: boolean;
+  presetId: string;
+  modelId: string;
+  label: string;
+  contextLength: string;
+  requireDualT4: boolean;
+  tokenRotated: boolean;
+  tokenHint: string;
+  script: string;
 }
 
 export interface ApprovedUserRule {

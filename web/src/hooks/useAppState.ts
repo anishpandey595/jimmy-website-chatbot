@@ -40,7 +40,13 @@ import {
   startServerGoogleLogin,
   syncBackupToDrive,
 } from '../services/googleDrive';
-import { fetchWorkerMe } from '../services/workerApi';
+import {
+  fetchUserKaggleStatus,
+  fetchWorkerMe,
+} from '../services/workerApi';
+import {
+  type UserKaggleStatusResponse,
+} from '../types';
 
 const BYOK_SETTINGS_KEY = 'jimmy_byok_settings_v2';
 const USER_PROFILE_KEY = 'jimmy_user_profile_v1';
@@ -67,6 +73,8 @@ export function useAppState() {
   const [googleToken, setGoogleToken] = useState<string | null>(() => getSavedDriveToken());
   const [sessionExpired, setSessionExpired] = useState(false);
   const [workerUser, setWorkerUser] = useState<WorkerMeResponse | null>(null);
+  const [userKaggleStatus, setUserKaggleStatus] = useState<UserKaggleStatusResponse | null>(null);
+  const lastUserKaggleCheckRef = useRef(0);
   const [isInitializingAuth, setIsInitializingAuth] = useState(true);
   const [serverAuthEnabled, setServerAuthEnabled] = useState(false);
   const [guestOptIn, setGuestOptIn] = useState<boolean>(() => isGuestModePersisted());
@@ -339,13 +347,81 @@ export function useAppState() {
     };
   }, [googleToken, serverAuthEnabled, tokenExpiresInSec]);
 
+  const refreshUserKaggleStatus = useCallback(async (tokenOverride?: string, force = false) => {
+    const tok = tokenOverride || getSavedDriveToken();
+    if (!tok) {
+      setUserKaggleStatus(null);
+      return null;
+    }
+    const now = Date.now();
+    if (!force && now - lastUserKaggleCheckRef.current < 15_000) {
+      return null;
+    }
+    lastUserKaggleCheckRef.current = now;
+    try {
+      const st = await fetchUserKaggleStatus(tok);
+      setUserKaggleStatus(st);
+      return st;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     if (googleToken) {
       void refreshWorkerUser(googleToken);
+      void refreshUserKaggleStatus(googleToken, true);
+    } else {
+      setUserKaggleStatus(null);
     }
-  }, [googleToken, refreshWorkerUser]);
+  }, [googleToken, refreshWorkerUser, refreshUserKaggleStatus]);
+
+  // Read-only throttled refresh when returning to the tab (ZERO KV writes)
+  useEffect(() => {
+    if (!googleToken) return;
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshUserKaggleStatus(googleToken, false);
+      }
+    };
+    document.addEventListener('visibilitychange', onWake);
+    return () => document.removeEventListener('visibilitychange', onWake);
+  }, [googleToken, refreshUserKaggleStatus]);
 
   const activeChat = chats.find((c) => c.id === activeChatId) || null;
+
+  const personalKaggleModels: ModelDefinition[] = useMemo(() => {
+    if (!userKaggleStatus?.connected || !userKaggleStatus.tunnelUrl) return [];
+    const ids = Array.from(
+      new Set([
+        ...(userKaggleStatus.activeModel ? [userKaggleStatus.activeModel] : []),
+        ...(Array.isArray(userKaggleStatus.models) ? userKaggleStatus.models : []),
+      ].filter(Boolean))
+    );
+    return ids.map((id) => {
+      const lower = id.toLowerCase();
+      const isQwen38 = lower.includes('qwen3.8-abliterated');
+      const isCoder30 = lower.includes('qwen3-coder-abliterated');
+      const name = isQwen38
+        ? 'Qwen 3.8 27B (My GPU)'
+        : isCoder30
+          ? 'Qwen3-Coder 30B (My GPU)'
+          : `${id.split('/').pop() || id} (My GPU)`;
+      const badges = isQwen38
+        ? (['Reasoning', 'Code', 'Vision', 'Uncensored'] as const)
+        : isCoder30
+          ? (['Fast', 'Code', 'Uncensored'] as const)
+          : (['Code', 'Uncensored'] as const);
+      return {
+        id,
+        name,
+        provider: 'kaggle' as const,
+        badges: [...badges],
+        enabled: true,
+        source: 'user_kaggle' as const,
+      };
+    });
+  }, [userKaggleStatus]);
 
   const availableModels: ModelDefinition[] = useMemo(() => {
     const adminModels: ModelDefinition[] =
@@ -354,7 +430,7 @@ export function useAppState() {
         : [];
 
     if (adminModels.length > 0 && !byokSettings.useByokMode) {
-      return [...adminModels, ...byokSettings.kaggleModels];
+      return [...personalKaggleModels, ...adminModels, ...byokSettings.kaggleModels];
     }
 
     // In BYOK mode, only show models for providers where the user has entered a key
@@ -367,9 +443,10 @@ export function useAppState() {
       return false;
     });
 
-    return [...configuredByok, ...byokSettings.kaggleModels];
+    return [...personalKaggleModels, ...configuredByok, ...byokSettings.kaggleModels];
   }, [
     workerUser,
+    personalKaggleModels,
     byokSettings.useByokMode,
     byokSettings.kaggleModels,
     byokSettings.keys,
@@ -808,6 +885,7 @@ export function useAppState() {
     setGoogleToken(null);
     setSessionExpired(false);
     setWorkerUser(null);
+    setUserKaggleStatus(null);
     setUserProfile({ mode: 'guest', name: 'Guest' });
     setSyncStatus('idle');
     setSyncError(null);
@@ -864,6 +942,8 @@ export function useAppState() {
     googleToken,
     sessionExpired,
     workerUser,
+    userKaggleStatus,
+    refreshUserKaggleStatus,
     availableModels,
     byokSettings,
     setByokSettings,

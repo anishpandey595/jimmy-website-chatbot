@@ -210,11 +210,12 @@ export async function streamChatResponse(
   globalSystemPrompt: string,
   byok: ByokSettings,
   signal: AbortSignal,
-  callbacks: StreamCallbacks
+  callbacks: StreamCallbacks,
+  personalKaggleUrl?: string | null
 ): Promise<void> {
   try {
     // 1. Admin-hosted model via Cloudflare Worker Proxy
-    if (model.source !== 'byok') {
+    if (model.source !== 'byok' && model.source !== 'user_kaggle') {
       if (!WORKER_URL) {
         throw new Error('Worker URL is not configured. Switch to My API Keys (BYOK) mode.');
       }
@@ -335,9 +336,14 @@ export async function streamChatResponse(
       baseUrl = 'https://openrouter.ai/api/v1';
       apiKey = byok.keys.openrouter.trim();
     } else if (model.provider === 'kaggle') {
-      baseUrl = byok.kaggleTunnelUrl.trim().replace(/\/+$/, '');
+      baseUrl = (personalKaggleUrl || byok.kaggleTunnelUrl || '').trim().replace(/\/+$/, '');
       apiKey = byok.kaggleTunnelApiKey.trim() || 'ollama';
       extraHeaders['ngrok-skip-browser-warning'] = 'true';
+      if (!baseUrl) {
+        throw new Error(
+          'Your personal Kaggle GPU is offline. Open Settings → My Kaggle GPU to run your Auto-Connect notebook or paste a tunnel URL.'
+        );
+      }
     }
 
     if (!baseUrl) throw new Error(`Missing Base URL for ${model.provider}.`);

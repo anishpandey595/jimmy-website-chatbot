@@ -19,14 +19,18 @@ import {
   connectManualKaggleTunnel,
   discoverAdminKaggleModels,
   fetchAdminConfig,
+  fetchAdminUsers,
   fetchKaggleAutoConnectCell,
   fetchKaggleStatus,
+  grantAdminRole,
+  revokeAdminRole,
   saveAdminConfig,
   startKaggleGpu,
   stopKaggleGpu,
   testAdminProvider,
 } from '../services/workerApi';
 import {
+  type AdminUsersResponse,
   type ApprovedUserRule,
   type KaggleGpuStatusResponse,
   type KaggleTierId,
@@ -108,6 +112,7 @@ interface AdminPanelModalProps {
   onClose: () => void;
   googleToken: string | null;
   isAdmin: boolean;
+  isSuperAdmin?: boolean;
   serverAuthEnabled?: boolean;
   onConfigSaved: () => void;
 }
@@ -117,6 +122,7 @@ export function AdminPanelModal({
   onClose,
   googleToken,
   isAdmin,
+  isSuperAdmin = false,
   serverAuthEnabled = false,
   onConfigSaved,
 }: AdminPanelModalProps) {
@@ -159,7 +165,57 @@ export function AdminPanelModal({
   const [showCellPreview, setShowCellPreview] = useState(false);
   const [copiedCell, setCopiedCell] = useState(false);
   const [adminTab, setAdminTab] = useState<'gpu' | 'keys' | 'models' | 'access'>('gpu');
+  const [directoryData, setDirectoryData] = useState<AdminUsersResponse | null>(null);
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [roleBusy, setRoleBusy] = useState(false);
   const prevStateRef = useRef<string | null>(null);
+
+  const loadDirectory = () => {
+    if (!googleToken || !isSuperAdmin) return;
+    fetchAdminUsers(googleToken)
+      .then((res) => setDirectoryData(res))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (!isOpen || !isSuperAdmin || !googleToken) return;
+    loadDirectory();
+  }, [isOpen, isSuperAdmin, googleToken]);
+
+  const handleGrantAdmin = async (email: string) => {
+    if (!googleToken || !isSuperAdmin) return;
+    const trimmed = email.trim().toLowerCase();
+    if (!trimmed) return;
+    setRoleBusy(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      await grantAdminRole(googleToken, trimmed);
+      setNewAdminEmail('');
+      setStatusMsg(`Granted Admin permissions to ${trimmed}.`);
+      loadDirectory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to grant admin role');
+    } finally {
+      setRoleBusy(false);
+    }
+  };
+
+  const handleRevokeAdmin = async (email: string) => {
+    if (!googleToken || !isSuperAdmin) return;
+    setRoleBusy(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      await revokeAdminRole(googleToken, email);
+      setStatusMsg(`Revoked Admin permissions from ${email}.`);
+      loadDirectory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke admin role');
+    } finally {
+      setRoleBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen || !isAdmin || !googleToken) return;
@@ -1000,8 +1056,127 @@ export function AdminPanelModal({
               </div>
             </div>
 
-            {/* TAB: Per-Email Approved Users & Quotas */}
+            {/* TAB: Per-Email Approved Users, Multi-Admin Roles & Quotas */}
             <div className={adminTab === 'access' ? 'space-y-5' : 'hidden'}>
+              {/* Super Admin Role Delegation */}
+              <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                      Admins &amp; Signed-In Users
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      Open Google auto-login is enabled. Ensure Google Cloud Console{' '}
+                      <strong>Audience</strong> is set to <strong>In production</strong> for new accounts.
+                    </p>
+                  </div>
+                  <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
+                    {isSuperAdmin ? 'Super Admin' : 'Delegated Admin'}
+                  </span>
+                </div>
+
+                {!isSuperAdmin ? (
+                  <p className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-muted)]">
+                    Only the immutable Super Admin can view the full user directory or grant/revoke Admin roles.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="email"
+                        value={newAdminEmail}
+                        onChange={(e) => setNewAdminEmail(e.target.value)}
+                        placeholder="colleague@gmail.com"
+                        className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={roleBusy || !newAdminEmail.trim()}
+                        onClick={() => void handleGrantAdmin(newAdminEmail)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        <span>Grant Admin</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {(directoryData?.users || []).map((u) => (
+                        <div
+                          key={u.email}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-text)]">
+                              {u.picture ? (
+                                <img
+                                  src={u.picture}
+                                  referrerPolicy="no-referrer"
+                                  alt={u.name}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                (u.name || u.email).charAt(0).toUpperCase()
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-[var(--text-primary)]">
+                                {u.name}
+                              </div>
+                              <div className="truncate text-[10px] text-[var(--text-muted)]">
+                                {u.email}
+                                {u.lastSeenAt
+                                  ? ` • Seen ${new Date(u.lastSeenAt).toLocaleDateString()}`
+                                  : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                                u.role === 'super_admin'
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                                  : u.role === 'admin'
+                                    ? 'bg-emerald-500/15 text-emerald-500'
+                                    : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {u.role === 'super_admin'
+                                ? 'Super Admin'
+                                : u.role === 'admin'
+                                  ? 'Admin'
+                                  : 'User'}
+                            </span>
+                            {u.role === 'super_admin' ? (
+                              <span className="text-[10px] text-[var(--text-muted)]">Owner</span>
+                            ) : u.role === 'admin' ? (
+                              <button
+                                type="button"
+                                disabled={roleBusy}
+                                onClick={() => void handleRevokeAdmin(u.email)}
+                                className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[10px] font-medium text-rose-500 hover:bg-rose-500/20 disabled:opacity-50"
+                              >
+                                Revoke
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={roleBusy}
+                                onClick={() => void handleGrantAdmin(u.email)}
+                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                              >
+                                Make Admin
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+
               <div>
               <h3 className="mb-2 text-xs font-semibold tracking-wider text-[#5F6368] uppercase dark:text-[#9AA0A6]">
                 Approved Users, Per-Email Models &amp; Daily Quotas

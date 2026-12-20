@@ -3,6 +3,8 @@ import {
   Check,
   Cloud,
   CloudDownload,
+  Copy,
+  Cpu,
   Download,
   Eye,
   EyeOff,
@@ -12,8 +14,10 @@ import {
   LogOut,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Server,
+  ShieldAlert,
   Trash2,
   Upload,
   User,
@@ -24,6 +28,11 @@ import { fetchByokKaggleModels } from '../services/ai';
 import { getAuthSyncBadge } from '../services/authSyncState';
 import { getStorageStats, type StorageStats } from '../services/db';
 import { getUserInitial, resolveAvatarUrl } from '../services/uiHelpers';
+import {
+  disconnectUserKaggle,
+  generateUserKaggleCell,
+  rotateUserKaggleToken,
+} from '../services/workerApi';
 import {
   clampTtsSpeed,
   getVoiceById,
@@ -39,17 +48,53 @@ import type {
   ByokSettings,
   DriveBackupPayload,
   ThemeMode,
+  UserKagglePreset,
+  UserKaggleStatusResponse,
   UserProfile,
 } from '../types';
 import { KaggleGuideModal } from './KaggleGuideModal';
 
-export type ProfileSettingsTab = 'profile' | 'voice' | 'keys' | 'sync';
+export type ProfileSettingsTab = 'profile' | 'voice' | 'keys' | 'kaggle' | 'sync';
+
+const DEFAULT_USER_KAGGLE_PRESETS: UserKagglePreset[] = [
+  {
+    id: 'qwen38-27b',
+    modelId: 'huihui_ai/Qwen3.8-abliterated:27b',
+    label: 'Qwen 3.8 27B Abliterated',
+    summary: 'Deep Analysis, Coding, Vision & Uncensored Reasoning (32K Context)',
+    contextLength: '32768',
+    accelerator: 'GPU T4 x2',
+    requireDualT4: true,
+    badges: ['Reasoning', 'Code', 'Vision', 'Uncensored'],
+  },
+  {
+    id: 'qwen3-coder-30b',
+    modelId: 'huihui_ai/qwen3-coder-abliterated:30b',
+    label: 'Qwen3-Coder 30B-A3B Abliterated',
+    summary: 'Fast Pure Uncensored MoE Coding, Direct Answers (32K Context)',
+    contextLength: '32768',
+    accelerator: 'GPU T4 x2',
+    requireDualT4: true,
+    badges: ['Fast', 'Code', 'Uncensored'],
+  },
+  {
+    id: 'fast-14b',
+    modelId: 'hf.co/mradermacher/Qwen2.5-14B-Instruct-abliterated-v2-GGUF:Q4_K_M',
+    label: 'Qwen2.5-14B Abliterated v2',
+    summary: 'Lighter Single-T4 General Uncensored (16K Context)',
+    contextLength: '16384',
+    accelerator: 'GPU T4',
+    requireDualT4: false,
+    badges: ['Fast', 'Uncensored'],
+  },
+];
 
 interface ProfileSettingsModalProps {
   isOpen: boolean;
   initialTab?: ProfileSettingsTab;
   onClose: () => void;
   profile: UserProfile;
+  googleToken?: string | null;
   authSyncStatus: AuthSyncStatus;
   syncError: string | null;
   lastSyncedAt: number | null;
@@ -57,6 +102,8 @@ interface ProfileSettingsModalProps {
   isApprovedUser: boolean;
   settings: ByokSettings;
   onUpdateSettings: (next: ByokSettings) => void;
+  userKaggleStatus?: UserKaggleStatusResponse | null;
+  onRefreshUserKaggleStatus?: () => Promise<unknown>;
   ttsSettings: TtsSettings;
   onUpdateTtsSettings: (next: TtsSettings) => void;
   activeTtsEngine: TtsEngineKind;
@@ -76,6 +123,7 @@ export function ProfileSettingsModal({
   initialTab = 'profile',
   onClose,
   profile,
+  googleToken,
   authSyncStatus,
   syncError,
   lastSyncedAt,
@@ -83,6 +131,8 @@ export function ProfileSettingsModal({
   isApprovedUser,
   settings,
   onUpdateSettings,
+  userKaggleStatus,
+  onRefreshUserKaggleStatus,
   ttsSettings,
   onUpdateTtsSettings,
   activeTtsEngine,
@@ -107,6 +157,14 @@ export function ProfileSettingsModal({
   const [kaggleStatus, setKaggleStatus] = useState('');
   const [fetchingKaggle, setFetchingKaggle] = useState(false);
   const [showKaggleGuide, setShowKaggleGuide] = useState(false);
+  const [selectedUserPreset, setSelectedUserPreset] = useState('qwen38-27b');
+  const [customUserModel, setCustomUserModel] = useState('');
+  const [userCellBusy, setUserCellBusy] = useState(false);
+  const [userCellCopied, setUserCellCopied] = useState(false);
+  const [userTokenHint, setUserTokenHint] = useState('');
+  const [userKaggleMsg, setUserKaggleMsg] = useState('');
+  const [userKaggleErr, setUserKaggleErr] = useState('');
+  const [userActionBusy, setUserActionBusy] = useState(false);
 
   const [confirmClear, setConfirmClear] = useState(false);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
@@ -232,8 +290,75 @@ export function ProfileSettingsModal({
     }
   };
 
+  const handleCopyUserAutoConnectCell = async () => {
+    if (!googleToken) {
+      setUserKaggleErr('Sign in with Google to use Auto-Connect (or use Manual Tunnel URL below).');
+      return;
+    }
+    setUserCellBusy(true);
+    setUserKaggleErr('');
+    setUserKaggleMsg('');
+    try {
+      const res = await generateUserKaggleCell(googleToken, {
+        presetId: selectedUserPreset === '__custom__' ? undefined : selectedUserPreset,
+        customModelId: selectedUserPreset === '__custom__' ? customUserModel.trim() : undefined,
+      });
+      await navigator.clipboard.writeText(res.script);
+      setUserTokenHint(res.tokenHint);
+      setUserCellCopied(true);
+      setTimeout(() => setUserCellCopied(false), 3000);
+      setUserKaggleMsg(
+        `Copied personal Auto-Connect cell for ${res.modelId} (${res.contextLength} ctx). Paste into a PRIVATE Kaggle notebook, select ${res.requireDualT4 ? 'GPU T4 x2' : 'GPU T4'} + Internet On, and click Run All.`
+      );
+      await onRefreshUserKaggleStatus?.();
+    } catch (err) {
+      setUserKaggleErr(err instanceof Error ? err.message : 'Failed to generate cell.');
+    } finally {
+      setUserCellBusy(false);
+    }
+  };
+
+  const handleRotateUserToken = async () => {
+    if (!googleToken) return;
+    setUserActionBusy(true);
+    setUserKaggleErr('');
+    setUserKaggleMsg('');
+    try {
+      const res = await rotateUserKaggleToken(googleToken);
+      setUserTokenHint(res.tokenHint);
+      setUserKaggleMsg('Token rotated! Any previous Kaggle notebook cell is now revoked.');
+      await onRefreshUserKaggleStatus?.();
+    } catch (err) {
+      setUserKaggleErr(err instanceof Error ? err.message : 'Failed to rotate token.');
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const handleDisconnectUserKaggle = async () => {
+    if (!googleToken) return;
+    setUserActionBusy(true);
+    setUserKaggleErr('');
+    setUserKaggleMsg('');
+    try {
+      await disconnectUserKaggle(googleToken);
+      setUserKaggleMsg('Personal Kaggle tunnel disconnected.');
+      await onRefreshUserKaggleStatus?.();
+    } catch (err) {
+      setUserKaggleErr(err instanceof Error ? err.message : 'Failed to disconnect.');
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const userPresets =
+    userKaggleStatus?.presets && userKaggleStatus.presets.length > 0
+      ? userKaggleStatus.presets
+      : DEFAULT_USER_KAGGLE_PRESETS;
+
   const tabs: Array<{ id: ProfileSettingsTab; label: string; icon: typeof User }> = [
     { id: 'profile', label: 'Profile', icon: User },
+    { id: 'kaggle', label: 'My Kaggle GPU', icon: Cpu },
     { id: 'voice', label: 'Voice & Speech', icon: Volume2 },
     { id: 'keys', label: 'API Keys', icon: KeyRound },
     { id: 'sync', label: 'Cloud Sync', icon: Cloud },
@@ -373,6 +498,214 @@ export function ProfileSettingsModal({
                   <span>Sign in with Google</span>
                 </button>
               )}
+            </div>
+          )}
+
+          {/* TAB: My Kaggle GPU (Personal Auto-Connect + Manual Fallback) */}
+          {tab === 'kaggle' && (
+            <div className="space-y-4">
+              {/* Mode 1 — Auto-Connect Notebook */}
+              <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                      Mode 1 — Personal Auto-Connect Notebook (Recommended)
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      Strictly isolated to your account • Zero heartbeat bloat
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
+                        userKaggleStatus?.connected
+                          ? 'bg-emerald-500/15 text-emerald-500'
+                          : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          userKaggleStatus?.connected ? 'bg-emerald-500' : 'bg-slate-400'
+                        }`}
+                      />
+                      {userKaggleStatus?.connected ? 'Online' : 'Offline'}
+                    </span>
+                    {googleToken && (
+                      <button
+                        type="button"
+                        onClick={() => void onRefreshUserKaggleStatus?.()}
+                        title="Refresh personal GPU status"
+                        className="rounded-lg border border-[var(--border-subtle)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {userKaggleStatus?.connected && userKaggleStatus.tunnelUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-[var(--text-primary)]">
+                        {userKaggleStatus.activeModel || userKaggleStatus.models[0] || 'Personal GPU'}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {userKaggleStatus.tunnelUrl}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={userActionBusy}
+                      onClick={() => void handleDisconnectUserKaggle()}
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-500 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      Disconnect
+                    </button>
+                  </div>
+                )}
+
+                {!isGoogle ? (
+                  <p className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                    Sign in with Google to generate your personal Auto-Connect Kaggle cell, or use
+                    Manual Tunnel URL below.
+                  </p>
+                ) : (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-[10px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+                        Select Model Preset
+                      </label>
+                      <select
+                        value={selectedUserPreset}
+                        onChange={(e) => setSelectedUserPreset(e.target.value)}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      >
+                        {userPresets.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label} — {p.accelerator} ({p.contextLength === '32768' ? '32K' : '16K'} ctx)
+                          </option>
+                        ))}
+                        <option value="__custom__">Custom Ollama / Hugging Face Model ID...</option>
+                      </select>
+                      {selectedUserPreset === '__custom__' && (
+                        <input
+                          type="text"
+                          value={customUserModel}
+                          onChange={(e) => setCustomUserModel(e.target.value)}
+                          placeholder="huihui_ai/Qwen3.8-abliterated:27b"
+                          className="mt-2 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={userCellBusy || (selectedUserPreset === '__custom__' && !customUserModel.trim())}
+                      onClick={() => void handleCopyUserAutoConnectCell()}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>
+                        {userCellBusy
+                          ? 'Generating Personal Cell...'
+                          : userCellCopied
+                            ? 'Copied My Auto-Connect Kaggle Cell!'
+                            : 'Copy My Auto-Connect Kaggle Cell'}
+                      </span>
+                    </button>
+
+                    <ol className="list-decimal space-y-1 pl-4 text-[11px] text-[var(--text-secondary)]">
+                      <li>Create a new <strong>Private</strong> Kaggle Notebook.</li>
+                      <li>
+                        Set Accelerator to <code>GPU T4 x2</code> + Internet <code>On</code> (never{' '}
+                        <code>TPU v5e-8</code>).
+                      </li>
+                      <li>Paste the cell &amp; click <strong>Run All</strong> — your model auto-appears in Model Selector!</li>
+                    </ol>
+
+                    {userKaggleErr && (
+                      <p className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-500">
+                        {userKaggleErr}
+                      </p>
+                    )}
+                    {userKaggleMsg && (
+                      <p className="rounded-lg bg-emerald-500/10 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-400">
+                        {userKaggleMsg}
+                      </p>
+                    )}
+
+                    {/* Security & Token Rotation Card */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px]">
+                      <div className="flex items-start gap-2 text-amber-800 dark:text-amber-200">
+                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <div>
+                          <div className="font-medium">Keep your Kaggle notebook Private</div>
+                          <div className="text-[10px] opacity-80">
+                            {userTokenHint
+                              ? `Token: ${userTokenHint}`
+                              : userKaggleStatus?.hasPairingToken
+                                ? 'Personal pairing token active'
+                                : 'Token created when you copy your cell'}
+                          </div>
+                        </div>
+                      </div>
+                      {userKaggleStatus?.hasPairingToken && (
+                        <button
+                          type="button"
+                          disabled={userActionBusy}
+                          onClick={() => void handleRotateUserToken()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-300"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Regenerate Token</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Mode 2 — Manual Tunnel URL Fallback (works in Guest mode too) */}
+              <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                    <Server className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                    <span>Mode 2 — Manual Tunnel URL</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowKaggleGuide(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+                    >
+                      <HelpCircle className="h-3 w-3" />
+                      <span>Guide</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchKaggle()}
+                      disabled={fetchingKaggle || !draft.kaggleTunnelUrl.trim()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-text)] disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${fetchingKaggle ? 'animate-spin' : ''}`} />
+                      <span>Fetch Models</span>
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="url"
+                  value={draft.kaggleTunnelUrl}
+                  onChange={(e) => {
+                    setSavedBadge(false);
+                    setDraft({ ...draft, kaggleTunnelUrl: e.target.value });
+                  }}
+                  placeholder="https://....trycloudflare.com/v1"
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+                {kaggleStatus && (
+                  <p className="text-[11px] text-[var(--accent-text)]">{kaggleStatus}</p>
+                )}
+              </div>
             </div>
           )}
 

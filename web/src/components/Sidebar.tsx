@@ -59,7 +59,7 @@ interface SidebarProps {
   onRenameFolder: (folderId: string, name: string) => void;
   onToggleFolderCollapsed: (folderId: string) => void;
   onDeleteFolder: (folderId: string) => void;
-  onOpenSettingsTab: (tab: 'profile' | 'voice' | 'keys' | 'sync') => void;
+  onOpenSettingsTab: (tab: 'profile' | 'voice' | 'keys' | 'kaggle' | 'sync') => void;
   onOpenAdminPanel: () => void;
   isAdmin: boolean;
   resolvedDark: boolean;
@@ -779,6 +779,19 @@ export function Sidebar({
             >
               <Volume2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               <span>Voice &amp; Speech</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onOpenSettingsTab('kaggle');
+                setMenuOpen(false);
+                onCloseMobile();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>My Kaggle GPU</span>
             </button>
 
             <button
