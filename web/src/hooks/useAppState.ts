@@ -19,6 +19,7 @@ import { loadChatsFromDB, loadFoldersFromDB, saveChatsToDB, saveFoldersToDB } fr
 import {
   computeProactiveRefreshDelayMs,
   deriveAuthSyncStatus,
+  isAuthEpochCurrent,
   isGuestModePersisted,
   setGuestModePersisted,
 } from '../services/authSyncState';
@@ -159,6 +160,8 @@ export function useAppState() {
   const hasHydratedCloudRef = useRef(false);
   const pendingSyncTimerRef = useRef<number | null>(null);
   const hasPendingSyncRef = useRef(false);
+  const authEpochRef = useRef(0);
+  const isSigningOutRef = useRef(false);
 
   // Immediately strip `#jimmy_auth=...` or `#auth_error=...` from the URL bar on boot
   useEffect(() => {
@@ -264,13 +267,19 @@ export function useAppState() {
   }, [userProfile]);
 
   const refreshWorkerUser = useCallback(async (tokenOverride?: string) => {
+    const epoch = authEpochRef.current;
     const tok = tokenOverride || getSavedDriveToken();
     if (!tok) {
-      setWorkerUser(null);
+      if (isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) {
+        setWorkerUser(null);
+      }
       return null;
     }
     try {
       const me = await fetchWorkerMe(tok);
+      if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) {
+        return null;
+      }
       setWorkerUser(me);
       setUserProfile((prev) => ({
         mode: 'google',
@@ -294,6 +303,7 @@ export function useAppState() {
 
   useEffect(() => {
     const onRefreshed = (e: Event) => {
+      if (isSigningOutRef.current) return;
       const detail = (e as CustomEvent<{ token?: string }>).detail;
       if (detail?.token) {
         setGoogleToken(detail.token);
@@ -301,6 +311,8 @@ export function useAppState() {
       }
     };
     const onExpired = () => {
+      // NEVER drop into Reconnect Google during or after an intentional Sign Out
+      if (isSigningOutRef.current || !getSavedDriveToken()) return;
       setSessionExpired(true);
     };
     window.addEventListener('jimmy:google-token-refreshed', onRefreshed);
@@ -315,10 +327,13 @@ export function useAppState() {
   useEffect(() => {
     const hasHeaderSession = Boolean(getStoredEncryptedSession());
     if (!googleToken || !GOOGLE_CLIENT_ID || (!serverAuthEnabled && !hasHeaderSession)) return;
+    const epoch = authEpochRef.current;
 
     const triggerSilentRefresh = () => {
+      if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
       void refreshViaServerCookie()
         .then((res) => {
+          if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
           if (res?.access_token) {
             setGoogleToken(res.access_token);
             setTokenExpiresInSec(res.expires_in);
@@ -349,9 +364,12 @@ export function useAppState() {
   }, [googleToken, serverAuthEnabled, tokenExpiresInSec]);
 
   const refreshUserKaggleStatus = useCallback(async (tokenOverride?: string, force = false) => {
+    const epoch = authEpochRef.current;
     const tok = tokenOverride || getSavedDriveToken();
     if (!tok) {
-      setUserKaggleStatus(null);
+      if (isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) {
+        setUserKaggleStatus(null);
+      }
       return null;
     }
     const now = Date.now();
@@ -361,6 +379,9 @@ export function useAppState() {
     lastUserKaggleCheckRef.current = now;
     try {
       const st = await fetchUserKaggleStatus(tok);
+      if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) {
+        return null;
+      }
       setUserKaggleStatus(st);
       return st;
     } catch {
@@ -677,11 +698,13 @@ export function useAppState() {
 
   const fetchAndMergeFromDrive = useCallback(
     async (interactive = false) => {
+      const epoch = authEpochRef.current;
       setSyncStatus('syncing');
       setSyncError(null);
       try {
         const localPayload = buildCurrentPayload();
         const remote = await restoreBackupFromDrive(GOOGLE_CLIENT_ID, localPayload, { interactive });
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
         const { merged, needsUpload } = mergeDriveBackups(localPayload, remote);
 
         isApplyingCloudStateRef.current = true;
@@ -703,9 +726,11 @@ export function useAppState() {
           setLastSyncedHash(computePayloadContentHash(merged));
           ts = Date.now();
         }
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
         recordSyncSuccess(ts);
       } catch (err) {
         isApplyingCloudStateRef.current = false;
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
         recordSyncFailure(err, 'Google Drive restore failed.');
       }
     },
@@ -739,26 +764,33 @@ export function useAppState() {
     [buildCurrentPayload, fetchAndMergeFromDrive, recordSyncFailure, recordSyncSuccess]
   );
 
-  // Startup session bootstrap: check server OAuth cookie / X-Jimmy-Session silently, then hydrate Drive
+  // Startup session bootstrap: runs ONCE when dbLoaded becomes true.
+  // NEVER re-runs when userProfile.mode changes (fixes 1st-click Sign Out race!).
   useEffect(() => {
     if (!dbLoaded) return;
     if (startupSyncAttemptedRef.current) return;
     startupSyncAttemptedRef.current = true;
+    const epoch = authEpochRef.current;
 
     void (async () => {
       try {
         const hadHashSession = Boolean(capturedHashSessionRef.current);
         const hasStoredSession = Boolean(getStoredEncryptedSession());
         const srvEnabled = await fetchServerAuthStatus();
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
         setServerAuthEnabled(srvEnabled || hadHashSession || hasStoredSession);
 
         if (srvEnabled || hadHashSession || hasStoredSession) {
           const refreshed = await refreshViaServerCookie().catch((err) => {
-            if (err instanceof GoogleSessionExpiredError) {
+            if (
+              err instanceof GoogleSessionExpiredError &&
+              isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)
+            ) {
               setSessionExpired(true);
             }
             return null;
           });
+          if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
           if (refreshed?.access_token) {
             setServerAuthEnabled(true);
             setGoogleToken(refreshed.access_token);
@@ -789,12 +821,16 @@ export function useAppState() {
           setSessionExpired(true);
         }
       } catch (err) {
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
         recordSyncFailure(err, 'Google session expired — please reconnect Google.');
       } finally {
-        setIsInitializingAuth(false);
+        if (isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) {
+          setIsInitializingAuth(false);
+        }
       }
     })();
-  }, [dbLoaded, userProfile.mode, fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbLoaded]);
 
   // Automatic 800ms debounced background sync on chat/folder mutations
   useEffect(() => {
@@ -877,9 +913,23 @@ export function useAppState() {
     await handleSignInGoogle({ reconsent: false });
   }, [handleSignInGoogle]);
 
-  const handleSignOut = useCallback(() => {
-    void logoutServerSession();
-    clearDriveToken();
+  const handleSignOut = useCallback(async () => {
+    // 1. Immediately bump auth epoch so ANY in-flight /auth/refresh, /api/me, or Drive sync is ignored
+    authEpochRef.current += 1;
+    isSigningOutRef.current = true;
+
+    // 2. Cancel any pending debounced Drive sync timer
+    if (pendingSyncTimerRef.current !== null) {
+      window.clearTimeout(pendingSyncTimerRef.current);
+      pendingSyncTimerRef.current = null;
+    }
+    hasPendingSyncRef.current = false;
+    hasHydratedCloudRef.current = false;
+    // CRITICAL: Keep startupSyncAttemptedRef TRUE so switching userProfile.mode never re-runs bootstrap
+    startupSyncAttemptedRef.current = true;
+
+    // 3. Immediately clear all in-memory user, auth, reconnect, and private chat/folder state
+    clearDriveToken(false);
     setLastSyncedHash(null);
     setGuestModePersisted(false);
     setGuestOptIn(false);
@@ -890,9 +940,36 @@ export function useAppState() {
     setUserProfile({ mode: 'guest', name: 'Guest' });
     setSyncStatus('idle');
     setSyncError(null);
-    startupSyncAttemptedRef.current = false;
-    hasHydratedCloudRef.current = false;
-    hasPendingSyncRef.current = false;
+    setLastSyncedAt(null);
+    setActiveChatId(null);
+
+    isApplyingCloudStateRef.current = true;
+    setChats([]);
+    setFolders([]);
+    setDeletedChatIds({});
+    setDeletedFolderIds({});
+    queueMicrotask(() => {
+      isApplyingCloudStateRef.current = false;
+    });
+
+    // Clear cached localStorage/IndexedDB workspace so Account A never lingers or bleeds into Account B
+    // (Account A's chats are safely backed up in Account A's Google Drive)
+    try {
+      localStorage.removeItem(USER_PROFILE_KEY);
+      localStorage.removeItem(LAST_SYNC_KEY);
+      localStorage.removeItem(DELETED_CHATS_KEY);
+      localStorage.removeItem(DELETED_FOLDERS_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    void Promise.all([saveChatsToDB([]), saveFoldersToDB([])]).catch(() => undefined);
+
+    // 4. Await server logout (deletes oauth_session:<id> + clears HttpOnly cookie, NEVER revokes Google grant)
+    try {
+      await logoutServerSession();
+    } finally {
+      isSigningOutRef.current = false;
+    }
   }, []);
 
   const authSyncStatus: AuthSyncStatus = useMemo(

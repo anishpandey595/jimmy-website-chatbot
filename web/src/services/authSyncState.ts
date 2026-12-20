@@ -124,6 +124,19 @@ export function shouldShowLoginGate(status: AuthSyncStatus): boolean {
 }
 
 /**
+ * Auth-epoch guard ensuring late in-flight `/auth/refresh`, `/api/me`, or Drive sync
+ * callbacks completing after an intentional Sign Out are strictly ignored.
+ */
+export function isAuthEpochCurrent(
+  capturedEpoch: number,
+  currentEpoch: number,
+  isSigningOut = false
+): boolean {
+  if (isSigningOut) return false;
+  return capturedEpoch === currentEpoch;
+}
+
+/**
  * Proactive silent refresh scheduled at (expires_in - 300s), clamped to at least 15s.
  */
 export function computeProactiveRefreshDelayMs(expiresInSec: number): number {

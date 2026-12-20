@@ -286,18 +286,32 @@ export function startServerGoogleLogin(reconsent = false): void {
   window.location.href = buildServerLoginUrl(reconsent);
 }
 
-export async function logoutServerSession(): Promise<void> {
+export async function logoutServerSession(timeoutMs = 4000): Promise<void> {
   const storedSession = getStoredEncryptedSession();
   setStoredEncryptedSession(null);
+  clearDriveToken(false);
   if (!WORKER_URL) return;
+
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer =
+    controller && typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+
   try {
     await fetch(`${WORKER_URL}/auth/logout`, {
       method: 'POST',
       credentials: 'include',
       headers: storedSession ? { 'X-Jimmy-Session': storedSession } : undefined,
+      signal: controller?.signal,
     });
   } catch {
-    // Ignore network errors on logout
+    // Ignore network/timeout errors on logout — local session is already wiped
+  } finally {
+    if (timer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timer);
+    }
   }
 }
 
@@ -366,7 +380,7 @@ function saveDriveToken(token: string, expiresInSec?: number | string): number {
   return tokenExpiresAt;
 }
 
-export function clearDriveToken(revokeRemote = true) {
+export function clearDriveToken(revokeRemote = false) {
   const rec = readStoredTokenRecord();
   if (revokeRemote && rec?.token && window.google?.accounts?.oauth2) {
     try {

@@ -1017,7 +1017,19 @@ export function App() {
         theme={theme}
         onChangeTheme={setTheme}
         onSignInGoogle={() => void handleSignInGoogle()}
-        onSignOut={handleSignOut}
+        onSignOut={() => {
+          stopSpeaking();
+          abortRef.current?.abort();
+          setStreamingMsgId(null);
+          setStreamingStatus(null);
+          setActiveArtifact(null);
+          setUsageByProvider({});
+          setKaggleStatus(null);
+          setLastTurnTokens(0);
+          setAdminOpen(false);
+          setProfileHubOpen(false);
+          void handleSignOut();
+        }}
         onSyncDrive={() => void handleSyncToDrive()}
         onRestoreDrive={() => void handleRestoreFromDrive()}
         onClearChats={clearAllChats}

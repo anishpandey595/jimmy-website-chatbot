@@ -1,9 +1,16 @@
+export interface AuthKvStore {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
 export interface AuthEnv {
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET?: string;
   ENCRYPTION_KEY?: string;
   SESSION_SECRET?: string;
   ALLOWED_ORIGINS: string;
+  JIMMY_KV?: AuthKvStore;
 }
 
 export interface SessionUser {
@@ -14,6 +21,7 @@ export interface SessionUser {
 }
 
 interface StoredSessionPayload {
+  sessionId?: string;
   refreshToken: string;
   user: SessionUser;
   updatedAt: number;
@@ -34,6 +42,85 @@ const SESSION_MAX_AGE_SEC = 15552000; // 180 days
 const OAUTH_TMP_MAX_AGE_SEC = 600; // 10 minutes
 const MAX_SESSION_BLOB_LEN = 8192;
 const OAUTH_SCOPES = 'openid email profile https://www.googleapis.com/auth/drive.file';
+export const OAUTH_USER_RT_PREFIX = 'oauth_user_rt:';
+export const OAUTH_SESSION_PREFIX = 'oauth_session:';
+
+export function buildUserRefreshTokenKey(sub?: string | null, email?: string | null): string | null {
+  const cleanSub = (sub || '').trim();
+  if (cleanSub) return `${OAUTH_USER_RT_PREFIX}sub:${cleanSub}`;
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (cleanEmail) return `${OAUTH_USER_RT_PREFIX}email:${cleanEmail}`;
+  return null;
+}
+
+export interface BuildGoogleAuthUrlInput {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state: string;
+  forceConsent?: boolean;
+}
+
+/**
+ * Builds the Google OAuth 2.0 authorization URL.
+ * - Default login uses `prompt=select_account` (NEVER `consent` by default) so returning users
+ *   who already granted Drive permission log straight in without repeating the consent screen.
+ * - `forceConsent: true` is reserved ONLY for explicit reconsent or the single loop-guarded
+ *   fallback when neither Google's callback nor KV holds a refresh token.
+ */
+export function buildGoogleAuthUrl(input: BuildGoogleAuthUrlInput): string {
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', input.clientId.trim());
+  authUrl.searchParams.set('redirect_uri', input.redirectUri);
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('scope', OAUTH_SCOPES);
+  authUrl.searchParams.set('access_type', 'offline');
+  authUrl.searchParams.set('include_granted_scopes', 'true');
+  authUrl.searchParams.set('code_challenge', input.codeChallenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
+  authUrl.searchParams.set('state', input.state);
+  authUrl.searchParams.set('prompt', input.forceConsent ? 'select_account consent' : 'select_account');
+  return authUrl.toString();
+}
+
+export interface ResolveCallbackRefreshTokenInput {
+  callbackRefreshToken?: string | null;
+  existingSessionRefreshToken?: string | null;
+  storedUserRefreshToken?: string | null;
+  alreadyForcedConsent?: boolean;
+}
+
+export type ResolveCallbackRefreshTokenResult =
+  | { refreshToken: string; source: 'callback' | 'session' | 'kv'; action: 'proceed' }
+  | { refreshToken: ''; source: 'none'; action: 'retry_consent' | 'fail_no_refresh_token' };
+
+/**
+ * Resolves the refresh token during `/auth/callback` without unnecessary consent prompts:
+ * 1. Fresh `refresh_token` from Google callback (preferred — persist to `oauth_user_rt:<userKey>`).
+ * 2. Stored user-scoped `refresh_token` from `oauth_user_rt:<userKey>` (returning user / account switch).
+ * 3. Existing session `refresh_token` (same browser re-login).
+ * 4. Otherwise trigger ONE loop-guarded `force_consent=1` retry; fail cleanly if already retried.
+ */
+export function resolveCallbackRefreshToken(
+  input: ResolveCallbackRefreshTokenInput
+): ResolveCallbackRefreshTokenResult {
+  const fromCallback = (input.callbackRefreshToken || '').trim();
+  if (fromCallback) {
+    return { refreshToken: fromCallback, source: 'callback', action: 'proceed' };
+  }
+  const fromKv = (input.storedUserRefreshToken || '').trim();
+  if (fromKv) {
+    return { refreshToken: fromKv, source: 'kv', action: 'proceed' };
+  }
+  const fromSession = (input.existingSessionRefreshToken || '').trim();
+  if (fromSession) {
+    return { refreshToken: fromSession, source: 'session', action: 'proceed' };
+  }
+  if (input.alreadyForcedConsent) {
+    return { refreshToken: '', source: 'none', action: 'fail_no_refresh_token' };
+  }
+  return { refreshToken: '', source: 'none', action: 'retry_consent' };
+}
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = '';
@@ -146,25 +233,35 @@ function redirectResponse(location: string, cookies: string[] = []): Response {
 }
 
 /**
- * Reads the encrypted session: HttpOnly cookie FIRST, then `X-Jimmy-Session` header
- * (for browsers that block third-party cookies on askjimmy.me -> *.workers.dev).
+ * Reads the encrypted session: HttpOnly cookie FIRST, then `X-Jimmy-Session` header.
+ * If the session carries a `sessionId` and `JIMMY_KV` is bound, verifies the session was not logged out.
  */
 async function readSession(
   request: Request,
-  secret: string
+  secret: string,
+  kv?: AuthKvStore
 ): Promise<{ session: StoredSessionPayload | null; mode: 'cookie' | 'header' | 'none'; hadCredential: boolean }> {
   const cookies = parseCookies(request.headers.get('Cookie'));
   const cookieBlob = cookies[SESSION_COOKIE_NAME];
   const headerBlob = (request.headers.get(SESSION_HEADER_NAME) || '').trim();
 
-  if (cookieBlob) {
-    const fromCookie = await decryptCookieValue<StoredSessionPayload>(cookieBlob, secret);
-    if (fromCookie?.refreshToken) return { session: fromCookie, mode: 'cookie', hadCredential: true };
-  }
-  if (headerBlob) {
-    const fromHeader = await decryptCookieValue<StoredSessionPayload>(headerBlob, secret);
-    if (fromHeader?.refreshToken) return { session: fromHeader, mode: 'header', hadCredential: true };
-  }
+  const tryValidate = async (blob: string | undefined, mode: 'cookie' | 'header') => {
+    if (!blob) return null;
+    const payload = await decryptCookieValue<StoredSessionPayload>(blob, secret);
+    if (!payload?.refreshToken) return null;
+    if (payload.sessionId && kv) {
+      const alive = await kv.get(`${OAUTH_SESSION_PREFIX}${payload.sessionId}`);
+      if (!alive) return null;
+    }
+    return { session: payload, mode, hadCredential: true as const };
+  };
+
+  const fromCookie = await tryValidate(cookieBlob, 'cookie');
+  if (fromCookie) return fromCookie;
+
+  const fromHeader = await tryValidate(headerBlob, 'header');
+  if (fromHeader) return fromHeader;
+
   return { session: null, mode: 'none', hadCredential: Boolean(cookieBlob || headerBlob) };
 }
 
@@ -206,16 +303,19 @@ export async function handleAuthRoute(
     );
   }
 
-  // POST /auth/logout — clears cookie and best-effort revokes the Google grant
+  // POST /auth/logout — deletes ONLY the ephemeral browser session & clears HttpOnly cookies.
+  // NEVER calls oauth2.googleapis.com/revoke and NEVER deletes oauth_user_rt:<userKey>
+  // so returning users keep their saved Drive permission without repeated consent screens.
   if (url.pathname === '/auth/logout' && request.method === 'POST') {
-    if (cookieSecret) {
-      const { session } = await readSession(request, cookieSecret);
-      if (session?.refreshToken) {
-        await fetch('https://oauth2.googleapis.com/revoke', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ token: session.refreshToken }),
-        }).catch(() => undefined);
+    if (cookieSecret && env.JIMMY_KV) {
+      const cookies = parseCookies(request.headers.get('Cookie'));
+      const headerBlob = (request.headers.get(SESSION_HEADER_NAME) || '').trim();
+      const candidates = [cookies[SESSION_COOKIE_NAME], headerBlob].filter(Boolean) as string[];
+      for (const blob of candidates) {
+        const parsed = await decryptCookieValue<StoredSessionPayload>(blob, cookieSecret);
+        if (parsed?.sessionId) {
+          await env.JIMMY_KV.delete(`${OAUTH_SESSION_PREFIX}${parsed.sessionId}`).catch(() => undefined);
+        }
       }
     }
     return json({ ok: true, clearStoredSession: true }, 200, [
@@ -234,37 +334,36 @@ export async function handleAuthRoute(
     );
   }
 
-  // GET /auth/login
+  // GET /auth/login — Default `prompt=select_account` (NO `consent` unless forced!)
   if (url.pathname === '/auth/login' && request.method === 'GET') {
     const returnTo = resolveSafeReturnTo(url.searchParams.get('return_to'), allowedOrigins);
-    const reconsent = url.searchParams.get('reconsent') === '1';
-    const { session: existing } = await readSession(request, cookieSecret);
-    // Only force the consent screen when explicitly asked or when we hold no refresh token yet
-    const forceConsent = reconsent || !existing?.refreshToken;
+    const forceConsent =
+      url.searchParams.get('reconsent') === '1' ||
+      url.searchParams.get('force_consent') === '1';
 
     const state = randomBase64Url(16);
     const codeVerifier = randomBase64Url(32);
     const codeChallenge = await computePkceChallenge(codeVerifier);
     const encryptedTmp = await encryptCookieValue(
-      { state, codeVerifier, returnTo, createdAt: Date.now(), forcedConsent: forceConsent } satisfies OAuthTempPayload,
+      {
+        state,
+        codeVerifier,
+        returnTo,
+        createdAt: Date.now(),
+        forcedConsent: forceConsent,
+      } satisfies OAuthTempPayload,
       cookieSecret
     );
 
-    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-    authUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID.trim());
-    authUrl.searchParams.set('redirect_uri', `${url.origin}/auth/callback`);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('scope', OAUTH_SCOPES);
-    authUrl.searchParams.set('access_type', 'offline');
-    authUrl.searchParams.set('include_granted_scopes', 'true');
-    authUrl.searchParams.set('code_challenge', codeChallenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    authUrl.searchParams.set('state', state);
-    if (forceConsent) {
-      authUrl.searchParams.set('prompt', 'select_account consent');
-    }
+    const authUrl = buildGoogleAuthUrl({
+      clientId: env.GOOGLE_CLIENT_ID,
+      redirectUri: `${url.origin}/auth/callback`,
+      codeChallenge,
+      state,
+      forceConsent,
+    });
 
-    return redirectResponse(authUrl.toString(), [buildTempCookie(encryptedTmp, OAUTH_TMP_MAX_AGE_SEC)]);
+    return redirectResponse(authUrl, [buildTempCookie(encryptedTmp, OAUTH_TMP_MAX_AGE_SEC)]);
   }
 
   // GET /auth/callback
@@ -309,35 +408,86 @@ export async function handleAuthRoute(
     const tokenData = (await tokenRes.json()) as { access_token?: string; refresh_token?: string };
     if (!tokenData.access_token) return failTo('missing_access_token');
 
-    // Preserve an existing valid refresh token if Google omits it on a re-login
-    const { session: existing } = await readSession(request, cookieSecret);
-    const refreshToken = tokenData.refresh_token || existing?.refreshToken || '';
-
-    if (!refreshToken) {
-      if (tmp.forcedConsent) {
-        // Consent was already forced and Google still issued no refresh token — stop, don't loop
-        return failTo('no_refresh_token');
-      }
-      const retryUrl = new URL(`${url.origin}/auth/login`);
-      retryUrl.searchParams.set('reconsent', '1');
-      retryUrl.searchParams.set('return_to', returnTo);
-      return redirectResponse(retryUrl.toString(), [buildTempCookie('', 0)]);
-    }
-
     const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
     const profile = userRes.ok
       ? ((await userRes.json()) as { sub?: string; name?: string; email?: string; picture?: string })
       : {};
+    const normalizedEmail = (profile.email || '').toLowerCase().trim();
+    const userRtKey = buildUserRefreshTokenKey(profile.sub, normalizedEmail);
+
+    let storedUserRefreshToken = '';
+    if (env.JIMMY_KV && userRtKey) {
+      const encRt = await env.JIMMY_KV.get(userRtKey);
+      if (encRt) {
+        const dec = await decryptCookieValue<{ refreshToken?: string }>(encRt, cookieSecret);
+        if (dec?.refreshToken) storedUserRefreshToken = dec.refreshToken;
+      }
+      // Fallback lookup by email if previously saved before sub was known
+      if (!storedUserRefreshToken && profile.sub && normalizedEmail) {
+        const emailRtKey = buildUserRefreshTokenKey(null, normalizedEmail);
+        if (emailRtKey && emailRtKey !== userRtKey) {
+          const encEmailRt = await env.JIMMY_KV.get(emailRtKey);
+          if (encEmailRt) {
+            const dec = await decryptCookieValue<{ refreshToken?: string }>(encEmailRt, cookieSecret);
+            if (dec?.refreshToken) storedUserRefreshToken = dec.refreshToken;
+          }
+        }
+      }
+    }
+
+    const { session: existing } = await readSession(request, cookieSecret, env.JIMMY_KV);
+    const sameUserExistingRt =
+      existing &&
+      normalizedEmail &&
+      existing.user?.email?.toLowerCase() === normalizedEmail
+        ? existing.refreshToken
+        : undefined;
+
+    const resolvedRt = resolveCallbackRefreshToken({
+      callbackRefreshToken: tokenData.refresh_token,
+      existingSessionRefreshToken: sameUserExistingRt,
+      storedUserRefreshToken,
+      alreadyForcedConsent: Boolean(tmp.forcedConsent),
+    });
+
+    if (resolvedRt.action === 'fail_no_refresh_token') {
+      return failTo('no_refresh_token');
+    }
+    if (resolvedRt.action === 'retry_consent') {
+      const retryUrl = new URL(`${url.origin}/auth/login`);
+      retryUrl.searchParams.set('force_consent', '1');
+      retryUrl.searchParams.set('return_to', returnTo);
+      return redirectResponse(retryUrl.toString(), [buildTempCookie('', 0)]);
+    }
+
+    // Persist freshly issued refresh_token per user (separate from ephemeral browser session)
+    if (env.JIMMY_KV && userRtKey && resolvedRt.source === 'callback') {
+      const encRt = await encryptCookieValue(
+        { refreshToken: resolvedRt.refreshToken, updatedAt: Date.now() },
+        cookieSecret
+      );
+      await env.JIMMY_KV.put(userRtKey, encRt);
+    }
+
+    const sessionId = randomBase64Url(18);
+    if (env.JIMMY_KV) {
+      await env.JIMMY_KV.put(
+        `${OAUTH_SESSION_PREFIX}${sessionId}`,
+        JSON.stringify({ email: normalizedEmail, createdAt: Date.now() }),
+        { expirationTtl: SESSION_MAX_AGE_SEC }
+      );
+    }
 
     const encryptedSession = await encryptCookieValue(
       {
-        refreshToken,
+        sessionId,
+        refreshToken: resolvedRt.refreshToken,
         user: {
           sub: profile.sub,
-          name: profile.name || profile.email || 'Google User',
-          email: (profile.email || '').toLowerCase().trim(),
+          name: profile.name || normalizedEmail || 'Google User',
+          email: normalizedEmail,
           picture: profile.picture,
         },
         updatedAt: Date.now(),
@@ -345,8 +495,6 @@ export async function handleAuthRoute(
       cookieSecret
     );
 
-    // Deliver the opaque ciphertext BOTH as HttpOnly cookie AND as a URL fragment
-    // (fragments are never sent to servers; the client strips it immediately on boot).
     return redirectResponse(`${returnTo}#jimmy_auth=${encodeURIComponent(encryptedSession)}`, [
       buildSessionCookie(encryptedSession, SESSION_MAX_AGE_SEC),
       buildTempCookie('', 0),
@@ -359,7 +507,7 @@ export async function handleAuthRoute(
       return json({ error: 'Origin not allowed.' }, 403);
     }
 
-    const { session, mode, hadCredential } = await readSession(request, cookieSecret);
+    const { session, mode, hadCredential } = await readSession(request, cookieSecret, env.JIMMY_KV);
     if (!session) {
       return json(
         {
@@ -385,6 +533,16 @@ export async function handleAuthRoute(
 
     if (!refreshRes.ok) {
       if (refreshRes.status === 400 || refreshRes.status === 401) {
+        // User manually revoked app access in Google settings — clear stale stored refresh token
+        if (env.JIMMY_KV) {
+          const userRtKey = buildUserRefreshTokenKey(session.user?.sub, session.user?.email);
+          if (userRtKey) {
+            await env.JIMMY_KV.delete(userRtKey).catch(() => undefined);
+          }
+          if (session.sessionId) {
+            await env.JIMMY_KV.delete(`${OAUTH_SESSION_PREFIX}${session.sessionId}`).catch(() => undefined);
+          }
+        }
         return json(
           {
             code: 'refresh_revoked',
@@ -414,10 +572,20 @@ export async function handleAuthRoute(
       );
     }
 
-    // Handle (rare) refresh-token rotation by re-issuing the encrypted session
+    // Handle refresh-token rotation by updating both session blob and user-scoped KV store
     let rotatedSession: string | undefined;
     const setCookies: string[] = [];
     if (refreshed.refresh_token && refreshed.refresh_token !== session.refreshToken) {
+      if (env.JIMMY_KV) {
+        const userRtKey = buildUserRefreshTokenKey(session.user?.sub, session.user?.email);
+        if (userRtKey) {
+          const encRt = await encryptCookieValue(
+            { refreshToken: refreshed.refresh_token, updatedAt: Date.now() },
+            cookieSecret
+          );
+          await env.JIMMY_KV.put(userRtKey, encRt);
+        }
+      }
       rotatedSession = await encryptCookieValue(
         { ...session, refreshToken: refreshed.refresh_token, updatedAt: Date.now() },
         cookieSecret
