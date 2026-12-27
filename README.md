@@ -1,27 +1,36 @@
-# AskJimmy
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/header-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/header-light.svg" />
+  <img alt="AskJimmy — Multi-Model AI Workspace" src="./assets/header-light.svg" width="100%" />
+</picture>
 
-A bring-your-own-key (BYOK) multi-model AI web workspace built with React 19, Vite 6, Tailwind 4, a Cloudflare Worker API proxy, and optional Kaggle Dual-T4 GPU serving — live at [askjimmy.me](https://askjimmy.me).
+A fast, bring-your-own-key AI chat workspace live at **[askjimmy.me](https://askjimmy.me)** — built for developers and students who want clean code rendering, math support, PDF exports, and optional self-hosted open-weight GPU models without paying for another wrapper.
 
 ![AskJimmy Workspace](./assets/askjimmy-hero.png)
 
-## Walkthrough
-
+<!-- MP4_SLOT -->
 ![AskJimmy Demo](./assets/askjimmy-demo.gif)
 
 <table>
   <tr>
-    <td width="50%"><img src="./assets/askjimmy-structured-output.png" width="100%" alt="Structured code and table output" /></td>
-    <td width="50%"><img src="./assets/askjimmy-actions-export.png" width="100%" alt="Actions and export controls" /></td>
+    <td width="50%"><img src="./assets/askjimmy-structured-output.png" width="100%" alt="Structured SQL and code output" /></td>
+    <td width="50%"><img src="./assets/askjimmy-actions-export.png" width="100%" alt="Actions and PDF export" /></td>
   </tr>
 </table>
 
-## What It Actually Solves
+## Why I Built This
 
-- **Clean multi-provider chat UI** — Syntax-highlighted code (`highlight.js` / `rehype-highlight`), LaTeX math (`katex`), GitHub-flavored tables (`remark-gfm`), and sanitized markdown rendering.
-- **Document & PDF export workflows** — Client-side PDF reading (`pdfjs-dist`) and export (`jspdf`) directly in the browser without leaking prompts to third-party renderers.
-- **Separated proxy & GPU backend** — API proxy logic lives cleanly in a Wrangler 4 Cloudflare Worker while optional self-hosted inference scripts sit in `kaggle/jimmy-uncensored-gpu/`.
+- **One clean workspace instead of five browser tabs** — Switch between cloud providers or a self-hosted Kaggle Dual-T4 GPU server without changing your workflow.
+- **Readable technical output** — First-class syntax highlighting (`highlight.js`), LaTeX math (`katex`), GitHub-flavored tables (`remark-gfm`), and client-side PDF reading/export (`pdfjs-dist` + `jspdf`).
+- **Your keys stay yours** — Local-first browser settings with secrets kept strictly in git-ignored `.env.local` and `.dev.vars` files.
 
-## Architecture
+## How It Works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/arch-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/arch-light.svg" />
+  <img alt="AskJimmy Architecture Flow" src="./assets/arch-light.svg" width="100%" />
+</picture>
 
 ```text
 jimmy-website-chatbot/
@@ -33,15 +42,14 @@ jimmy-website-chatbot/
 
 ## Quickstart
 
-### Web app (`web/`)
+### Web App (`web/`)
 
 ```powershell
 cd web
 npm install
 npm run dev      # Local dev server
-npm run test     # Vitest unit tests
+npm run test     # Vitest unit checks
 npm run build    # Type-check & production build
-npm run preview  # Preview built app
 ```
 
 ### Cloudflare Worker (`workers/jimmy-api-proxy/`)
@@ -53,15 +61,19 @@ npm run typecheck
 npx wrangler deploy --dry-run
 ```
 
-> Secrets belong in `web/.env.local` and `workers/jimmy-api-proxy/.dev.vars` (both git-ignored).
+## Tradeoffs & Current Limits
+
+- **BYOK required:** You bring your own provider keys or Kaggle GPU session—there is no hosted paid billing layer.
+- **Kaggle T4 sessions are ephemeral:** The self-hosted GPU backend runs on free Kaggle Dual-T4 notebooks, so sessions need a quick restart after idle timeout.
 
 ---
 
 <p align="center">
-  <sub>Part of <a href="https://github.com/anishpandey595">Anish Kumar Pandey's</a> workshop · Also see:
+  <sub>Built by <a href="https://github.com/anishpandey595">Anish Kumar Pandey</a> ·
   <a href="https://github.com/anishpandey595/jimmy-website-chatbot">AskJimmy</a> ·
-  <a href="https://github.com/anishpandey595/expenseflow-slm-finetune">ExpenseFlow SLM</a> ·
+  <a href="https://github.com/anishpandey595/mia-desktop">Mia Desktop</a> ·
   <a href="https://github.com/anishpandey595/hybrid-abstention-rag">Hybrid Abstention RAG</a> ·
+  <a href="https://github.com/anishpandey595/expenseflow-slm-finetune">ExpenseFlow SLM</a> ·
   <a href="https://github.com/anishpandey595/career-autopilot-jobscraper">Career Autopilot</a> ·
   <a href="https://github.com/anishpandey595/quick-shot">QuickShot</a></sub>
 </p>
