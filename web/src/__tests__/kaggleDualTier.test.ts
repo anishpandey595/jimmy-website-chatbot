@@ -6,14 +6,22 @@ import {
   DEFAULT_FAST_14B_MODEL,
   DEFAULT_FAST_14B_SLUG,
   DUAL_T4_CONTEXT_LENGTH,
+  evaluateKaggleHeartbeat,
+  evaluateKaggleRegister,
+  evaluateKaggleUnregister,
+  formatKaggleUpstreamError,
   generateKaggle32bAutoConnectCell,
   generateKaggleGpuScript,
+  isCloudflareTunnelErrorBody,
   isDowngradedModelFor32b,
   isDualT4ModelId,
+  isRetryableKaggleStatus,
+  isSameTunnelUrl,
   isVerified32bPreset,
   matchTryCloudflareUrl,
   migrateDual32bModelId,
   normalizeKaggleSlug,
+  normalizeTunnelUrlForCompare,
   resolveKaggleTierConfig,
   sanitizeKaggleModelId,
   SINGLE_T4_CONTEXT_LENGTH,
@@ -316,6 +324,376 @@ describe('Kaggle Dual-Tier Automation (14B untouched + dedicated 32B)', () => {
       expect(fallbackScript).toContain('WEBHOOK_SECRET = "sec-only-test"');
       expect(fallbackScript).toContain('REGISTER_TOKEN = ""');
       expect(fallbackScript).toContain('REQUIRE_DUAL_T4 = True');
+    });
+  });
+
+  describe('Tunnel DNS readiness gate, cloudflared recovery & explicit register response checking', () => {
+    it.each([
+      {
+        label: 'Admin Dual-T4 auto-connect cell',
+        script: generateKaggle32bAutoConnectCell({
+          webhookBaseUrl: 'https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev',
+          registerToken: 'reg-tok',
+          runToken: 'run-tok-32b',
+        }),
+      },
+      {
+        label: 'Admin Fast-14B script',
+        script: generateKaggleGpuScript({
+          modelId: DEFAULT_FAST_14B_MODEL,
+          idleTimeoutMinutes: 15,
+          webhookBaseUrl: 'https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev',
+          webhookSecret: 'sec-tok',
+          runToken: 'run-tok-14b',
+          gpuTier: 'single-t4',
+        }),
+      },
+    ])('$label waits for public /v1/models HTTP 200, auto-restarts cloudflared, and checks register JSON', ({ script }) => {
+      expect(script).toContain('def wait_for_public_tunnel(');
+      expect(script).toContain('/v1/models');
+      expect(script).toContain('timeout_seconds=45');
+      expect(script).toContain('poll_interval=2.0');
+      expect(script).toContain('isinstance(payload.get("data"), list)');
+      expect(script).toContain('def start_cloudflared(max_attempts: int = 2)');
+      expect(script).toContain('_stop_cloudflared()');
+      expect(script).toContain('cloudflared exited while Ollama is still alive — auto-restarting tunnel...');
+      expect(script).toContain('is_tunnel_restart=True');
+      expect(script).toContain('reg_res.get("ok") is not True');
+      expect(script).toContain('reg_res.get("accepted") is False');
+      expect(script).toContain('reg_res.get("ignored") is True');
+      expect(script).toContain('active_run_token = returned_token.strip()');
+      expect(script).toContain('except urllib.error.HTTPError as exc:');
+      expect(script).toContain('"tunnelUrl": f"{current_tunnel_url}/v1"');
+    });
+
+    it('ensures DNS gate runs before /api/internal/kaggle-register call in generated script order', () => {
+      const script = generateKaggle32bAutoConnectCell({
+        webhookBaseUrl: 'https://jimmy-api-proxy.expenseflow-ai-proxy.workers.dev',
+        registerToken: 'reg-tok',
+        runToken: 'run-order-1',
+      });
+      const gateCall = script.indexOf('tunnel_url = start_cloudflared(max_attempts=2)');
+      const registerCall = script.indexOf('register_with_worker(tunnel_url, pulled_models');
+      expect(gateCall).toBeGreaterThan(-1);
+      expect(registerCall).toBeGreaterThan(gateCall);
+    });
+  });
+
+  describe('Worker registration superseding, startedAt reset & stale heartbeat/unregister guards', () => {
+    const NOW = 1_760_000_000_000;
+    const OLD_URL = 'https://old-dead-tunnel.trycloudflare.com/v1';
+    const NEW_URL = 'https://rid-platinum-placing-reads.trycloudflare.com/v1';
+
+    it('normalizes and compares tunnel URLs ignoring trailing slash and case', () => {
+      expect(normalizeTunnelUrlForCompare('  HTTPS://Foo-Bar.trycloudflare.com/v1/  ')).toBe(
+        'https://foo-bar.trycloudflare.com/v1'
+      );
+      expect(isSameTunnelUrl(NEW_URL, `${NEW_URL}/`)).toBe(true);
+      expect(isSameTunnelUrl(OLD_URL, NEW_URL)).toBe(false);
+    });
+
+    it.each([
+      {
+        label: 'brand-new runToken supersedes previous active run and resets startedAt',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-old',
+          supersededRunTokens: [],
+          startedAt: NOW - 900_000,
+          lastHeartbeat: NOW - 15_000,
+        },
+        input: {
+          tunnelUrl: NEW_URL,
+          runToken: 'tok-new',
+          now: NOW,
+          newRunTokenFallback: 'minted-1',
+        },
+        expectedAccepted: true,
+        expectedStop: false,
+        expectedReset: true,
+        expectedToken: 'tok-new',
+        mustSupersede: 'tok-old',
+      },
+      {
+        label: 're-running SAME pasted cell (same runToken) with brand-new tunnel accepts & resets startedAt',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-pasted',
+          supersededRunTokens: [],
+          startedAt: NOW - 948_000,
+          lastHeartbeat: NOW - 10_000,
+        },
+        input: {
+          tunnelUrl: NEW_URL,
+          runToken: 'tok-pasted',
+          source: 'manual_cell',
+          now: NOW,
+          newRunTokenFallback: 'minted-rerun-1',
+        },
+        expectedAccepted: true,
+        expectedStop: false,
+        expectedReset: true,
+        expectedToken: 'minted-rerun-1',
+        mustSupersede: 'tok-pasted',
+      },
+      {
+        label: 'cloudflared auto-restart with active runToken updates URL without resetting startedAt',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-live',
+          supersededRunTokens: [],
+          startedAt: NOW - 600_000,
+          lastHeartbeat: NOW - 15_000,
+        },
+        input: {
+          tunnelUrl: NEW_URL,
+          runToken: 'tok-live',
+          isTunnelRestart: true,
+          now: NOW,
+          newRunTokenFallback: 'should-not-use',
+        },
+        expectedAccepted: true,
+        expectedStop: false,
+        expectedReset: false,
+        expectedToken: 'tok-live',
+        mustSupersede: null,
+      },
+      {
+        label: 're-running older superseded manual_cell with brand-new live tunnel accepts & mints fresh token',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-prev',
+          supersededRunTokens: ['tok-older-cell'],
+          startedAt: NOW - 948_000,
+          lastHeartbeat: NOW - 10_000,
+        },
+        input: {
+          tunnelUrl: NEW_URL,
+          runToken: 'tok-older-cell',
+          source: 'manual_cell',
+          existingTunnelReachable: false,
+          now: NOW,
+          newRunTokenFallback: 'minted-fresh-2',
+        },
+        expectedAccepted: true,
+        expectedStop: false,
+        expectedReset: true,
+        expectedToken: 'minted-fresh-2',
+        mustSupersede: 'tok-prev',
+      },
+      {
+        label: 're-running older superseded manual_cell even when stale probe returns 200 accepts new manual cell',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-prev',
+          supersededRunTokens: ['tok-older-cell'],
+          startedAt: NOW - 300_000,
+          lastHeartbeat: NOW - 10_000,
+        },
+        input: {
+          tunnelUrl: NEW_URL,
+          runToken: 'tok-older-cell',
+          source: 'manual_cell',
+          existingTunnelReachable: true,
+          now: NOW,
+          newRunTokenFallback: 'minted-fresh-3',
+        },
+        expectedAccepted: true,
+        expectedStop: false,
+        expectedReset: true,
+        expectedToken: 'minted-fresh-3',
+        mustSupersede: 'tok-prev',
+      },
+      {
+        label: 'superseded token trying to re-register SAME URL is rejected with stop:true',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-live',
+          supersededRunTokens: ['tok-zombie'],
+          startedAt: NOW - 120_000,
+          lastHeartbeat: NOW - 5_000,
+        },
+        input: {
+          tunnelUrl: OLD_URL,
+          runToken: 'tok-zombie',
+          source: 'manual_cell',
+          now: NOW,
+          newRunTokenFallback: 'unused',
+        },
+        expectedAccepted: false,
+        expectedStop: true,
+        expectedReset: false,
+        expectedToken: 'tok-live',
+        mustSupersede: null,
+      },
+      {
+        label: 'superseded token background cloudflared_restart while newer tunnel is live is rejected',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: NEW_URL,
+          activeRunToken: 'tok-live',
+          supersededRunTokens: ['tok-zombie'],
+          startedAt: NOW - 60_000,
+          lastHeartbeat: NOW - 5_000,
+        },
+        input: {
+          tunnelUrl: 'https://rogue-zombie-tunnel.trycloudflare.com/v1',
+          runToken: 'tok-zombie',
+          isTunnelRestart: true,
+          now: NOW,
+          newRunTokenFallback: 'unused',
+        },
+        expectedAccepted: false,
+        expectedStop: true,
+        expectedReset: false,
+        expectedToken: 'tok-live',
+        mustSupersede: null,
+      },
+      {
+        label: 'empty-token legacy cell with brand-new URL accepts, resets startedAt, and mints token',
+        runtime: {
+          state: 'online' as const,
+          tunnelUrl: OLD_URL,
+          activeRunToken: 'tok-prev',
+          supersededRunTokens: [],
+          startedAt: NOW - 900_000,
+          lastHeartbeat: NOW - 10_000,
+        },
+        input: {
+          tunnelUrl: NEW_URL,
+          runToken: '',
+          now: NOW,
+          newRunTokenFallback: 'minted-legacy-1',
+        },
+        expectedAccepted: true,
+        expectedStop: false,
+        expectedReset: true,
+        expectedToken: 'minted-legacy-1',
+        mustSupersede: 'tok-prev',
+      },
+    ])('$label', ({ runtime, input, expectedAccepted, expectedStop, expectedReset, expectedToken, mustSupersede }) => {
+      const res = evaluateKaggleRegister(runtime, input);
+      expect(res.accepted).toBe(expectedAccepted);
+      expect(res.stop).toBe(expectedStop);
+      expect(res.resetStartedAt).toBe(expectedReset);
+      expect(res.effectiveRunToken).toBe(expectedToken);
+      if (mustSupersede) {
+        expect(res.nextSupersededRunTokens).toContain(mustSupersede);
+      }
+    });
+
+    it.each([
+      {
+        label: 'allows heartbeat from matching active token and matching tunnel',
+        incoming: { runToken: 'tok-live', tunnelUrl: NEW_URL },
+        expectedAllow: true,
+        expectedStop: false,
+      },
+      {
+        label: 'rejects & stops heartbeat from superseded token',
+        incoming: { runToken: 'tok-old', tunnelUrl: NEW_URL },
+        expectedAllow: false,
+        expectedStop: true,
+      },
+      {
+        label: 'rejects & stops heartbeat from mismatched token',
+        incoming: { runToken: 'tok-other', tunnelUrl: NEW_URL },
+        expectedAllow: false,
+        expectedStop: true,
+      },
+      {
+        label: 'rejects & stops heartbeat carrying OLD tunnel URL even with same token',
+        incoming: { runToken: 'tok-live', tunnelUrl: OLD_URL },
+        expectedAllow: false,
+        expectedStop: true,
+      },
+      {
+        label: 'rejects & stops empty-token heartbeat carrying OLD tunnel URL',
+        incoming: { runToken: '', tunnelUrl: OLD_URL },
+        expectedAllow: false,
+        expectedStop: true,
+      },
+    ])('heartbeat guard: $label', ({ incoming, expectedAllow, expectedStop }) => {
+      const runtime = {
+        state: 'online' as const,
+        tunnelUrl: NEW_URL,
+        activeRunToken: 'tok-live',
+        supersededRunTokens: ['tok-old'],
+        stopRequested: false,
+      };
+      const res = evaluateKaggleHeartbeat(runtime, incoming);
+      expect(res.allowUpdate).toBe(expectedAllow);
+      expect(res.stop).toBe(expectedStop);
+    });
+
+    it.each([
+      {
+        label: 'allows unregister from active token and matching tunnel',
+        incoming: { runToken: 'tok-live', tunnelUrl: NEW_URL },
+        expectedOffline: true,
+      },
+      {
+        label: 'ignores unregister from superseded token',
+        incoming: { runToken: 'tok-old', tunnelUrl: NEW_URL },
+        expectedOffline: false,
+      },
+      {
+        label: 'ignores unregister from mismatched token',
+        incoming: { runToken: 'tok-other', tunnelUrl: NEW_URL },
+        expectedOffline: false,
+      },
+      {
+        label: 'ignores unregister from OLD tunnel URL even with matching token',
+        incoming: { runToken: 'tok-live', tunnelUrl: OLD_URL },
+        expectedOffline: false,
+      },
+    ])('unregister guard: $label', ({ incoming, expectedOffline }) => {
+      const runtime = {
+        state: 'online' as const,
+        tunnelUrl: NEW_URL,
+        activeRunToken: 'tok-live',
+        supersededRunTokens: ['tok-old'],
+      };
+      const res = evaluateKaggleUnregister(runtime, incoming);
+      expect(res.shouldOffline).toBe(expectedOffline);
+      expect(res.ignored).toBe(!expectedOffline);
+    });
+  });
+
+  describe('Cloudflare 530 / 1016 / 1033 retry classification & user-facing errors', () => {
+    it.each([
+      { status: 530, expected: true },
+      { status: 502, expected: true },
+      { status: 503, expected: true },
+      { status: 500, expected: false },
+      { status: 429, expected: false },
+      { status: 200, expected: false },
+    ])('isRetryableKaggleStatus($status) -> $expected', ({ status, expected }) => {
+      expect(isRetryableKaggleStatus(status)).toBe(expected);
+    });
+
+    it.each([
+      { body: 'error code: 1016', expected: '1016' },
+      { body: 'Error 1016: Origin DNS error', expected: '1016' },
+      { body: 'error code: 1033', expected: '1033' },
+      { body: 'Cloudflare Tunnel Argo tunnel error', expected: '1033' },
+      { body: 'Internal server error', expected: null },
+    ])('isCloudflareTunnelErrorBody("$body") -> $expected', ({ body, expected }) => {
+      expect(isCloudflareTunnelErrorBody(body)).toBe(expected);
+    });
+
+    it('formats actionable messages for 530/1016, 530/1033, generic 530, and non-530 statuses', () => {
+      expect(formatKaggleUpstreamError(530, 'error code: 1016')).toMatch(/530 \/ error 1016/i);
+      expect(formatKaggleUpstreamError(530, 'error code: 1016')).toMatch(/Admin Panel/i);
+      expect(formatKaggleUpstreamError(530, 'error code: 1033')).toMatch(/530 \/ error 1033/i);
+      expect(formatKaggleUpstreamError(530, 'edge error')).toMatch(/HTTP 530/i);
+      expect(formatKaggleUpstreamError(500, 'model crashed')).toBe('Upstream kaggle error (500): model crashed');
     });
   });
 });

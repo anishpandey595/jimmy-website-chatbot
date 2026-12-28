@@ -669,6 +669,32 @@ export function AdminPanelModal({
                   {kaggleStatus.state === 'online' && (
                     <span>Idle sleep in: {formatDuration(kaggleStatus.idleCountdownSeconds)}</span>
                   )}
+                  {kaggleStatus.state === 'online' && kaggleStatus.tunnelUrl && (() => {
+                    const cleanUrl = kaggleStatus.tunnelUrl.replace(/\/+$/, '');
+                    const modelsUrl = cleanUrl.endsWith('/v1')
+                      ? `${cleanUrl}/models`
+                      : `${cleanUrl}/v1/models`;
+                    let hostname = cleanUrl;
+                    try {
+                      hostname = new URL(cleanUrl).hostname;
+                    } catch {
+                      // Keep raw value if malformed
+                    }
+                    return (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>Tunnel:</span>
+                        <a
+                          href={modelsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={`Open ${modelsUrl}`}
+                          className="font-mono font-medium text-[#0B57D0] underline decoration-[#0B57D0]/40 underline-offset-2 hover:decoration-[#0B57D0] dark:text-[#A8C7FA] dark:decoration-[#A8C7FA]/40"
+                        >
+                          {hostname}
+                        </a>
+                      </span>
+                    );
+                  })()}
                 </div>
               )}
 

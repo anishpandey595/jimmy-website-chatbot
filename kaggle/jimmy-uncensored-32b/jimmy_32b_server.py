@@ -110,6 +110,8 @@ TUNNEL_REGEX = re.compile(r"https://(?!api\.)[a-z0-9-]+-[a-z0-9-]+\.trycloudflar
 
 ollama_proc = None
 cloudflared_proc = None
+active_run_token = RUN_TOKEN
+current_tunnel_url = ""
 start_time = time.time()
 _shutting_down = False
 
@@ -155,7 +157,7 @@ def report_stage(stage: str, detail: str = "") -> None:
                 "stage": stage,
                 "detail": detail,
                 "modelId": MODEL_ID,
-                "runToken": RUN_TOKEN,
+                "runToken": active_run_token,
                 "notebookSlug": NOTEBOOK_SLUG,
                 "gpuTier": GPU_TIER,
                 "tier": TIER_ID,
@@ -254,7 +256,8 @@ def cleanup_and_exit(reason: str, exit_code: int = 0) -> None:
             {
                 "reason": reason,
                 "modelId": MODEL_ID,
-                "runToken": RUN_TOKEN,
+                "tunnelUrl": f"{current_tunnel_url}/v1" if current_tunnel_url else "",
+                "runToken": active_run_token,
                 "notebookSlug": NOTEBOOK_SLUG,
                 "gpuTier": GPU_TIER,
                 "tier": TIER_ID,
@@ -362,52 +365,166 @@ def pull_32b_model() -> list[str]:
     return models if MODEL_ID in models else [MODEL_ID, *models]
 
 
-def start_cloudflared() -> str:
+def _stop_cloudflared() -> None:
     global cloudflared_proc
-    report_stage("tunneling", "Opening cloudflared HTTP/2 tunnel...")
-    log("Starting cloudflared tunnel (--protocol http2 --http-host-header localhost:11434)...")
-    cloudflared_proc = subprocess.Popen(
-        [
-            "cloudflared",
-            "tunnel",
-            "--url",
-            "http://127.0.0.1:11434",
-            "--protocol",
-            "http2",
-            "--http-host-header",
-            "localhost:11434",
-            "--no-autoupdate",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    tunnel_url_holder: list[str] = []
+    if cloudflared_proc and cloudflared_proc.poll() is None:
+        try:
+            cloudflared_proc.terminate()
+            cloudflared_proc.wait(timeout=5)
+        except Exception:
+            try:
+                cloudflared_proc.kill()
+            except Exception:
+                pass
+    cloudflared_proc = None
 
-    def reader() -> None:
-        assert cloudflared_proc is not None and cloudflared_proc.stdout is not None
-        for line in cloudflared_proc.stdout:
-            clean = line.strip()
-            match = TUNNEL_REGEX.search(clean)
-            if match and not tunnel_url_holder:
-                tunnel_url_holder.append(match.group(0))
-            elif "ERR" in clean or "failed" in clean.lower():
-                log(f"cloudflared: {clean[:140]}")
 
-    t = threading.Thread(target=reader, daemon=True)
-    t.start()
-
-    deadline = time.time() + 90
+def wait_for_public_tunnel(tunnel_url: str, timeout_seconds: int = 45, poll_interval: float = 2.0) -> bool:
+    """Poll the public trycloudflare.com /v1/models endpoint until HTTP 200 with JSON data list."""
+    models_url = f"{tunnel_url.rstrip('/')}/v1/models"
+    deadline = time.time() + timeout_seconds
+    attempt = 0
+    started_wait = time.time()
+    log(f"Verifying public DNS & HTTP 200 at {models_url} (up to {timeout_seconds}s)...")
     while time.time() < deadline:
-        if tunnel_url_holder:
-            url = tunnel_url_holder[0]
-            log(f"Tunnel ready: {url}")
-            return url
-        if cloudflared_proc.poll() is not None:
-            raise RuntimeError("cloudflared exited unexpectedly.")
-        time.sleep(0.5)
+        attempt += 1
+        if cloudflared_proc and cloudflared_proc.poll() is not None:
+            log("cloudflared exited while waiting for public DNS propagation.")
+            return False
+        try:
+            req = urllib.request.Request(
+                models_url,
+                method="GET",
+                headers={"User-Agent": "Jimmy-Tunnel-Probe/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                        waited = int(time.time() - started_wait)
+                        log(f"Public tunnel verified HTTP 200 after {waited}s ({attempt} probe(s)): {models_url}")
+                        return True
+        except urllib.error.HTTPError as exc:
+            if attempt == 1 or attempt % 5 == 0:
+                log(f"Waiting for public tunnel DNS/edge (HTTP {exc.code}, probe #{attempt})...")
+        except Exception as exc:
+            if attempt == 1 or attempt % 5 == 0:
+                log(f"Waiting for public tunnel DNS/edge ({type(exc).__name__}, probe #{attempt})...")
+        time.sleep(poll_interval)
+    log(f"Public tunnel readiness gate timed out after {timeout_seconds}s for {models_url}")
+    return False
 
-    raise RuntimeError("Timed out waiting for trycloudflare.com URL.")
+
+def start_cloudflared(max_attempts: int = 2) -> str:
+    global cloudflared_proc, current_tunnel_url
+    report_stage("tunneling", "Opening cloudflared HTTP/2 tunnel...")
+
+    for attempt in range(1, max_attempts + 1):
+        _stop_cloudflared()
+        log(f"Starting cloudflared tunnel (attempt {attempt}/{max_attempts}, --protocol http2 --http-host-header localhost:11434)...")
+        cloudflared_proc = subprocess.Popen(
+            [
+                "cloudflared",
+                "tunnel",
+                "--url",
+                "http://127.0.0.1:11434",
+                "--protocol",
+                "http2",
+                "--http-host-header",
+                "localhost:11434",
+                "--no-autoupdate",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        tunnel_url_holder: list[str] = []
+
+        def reader(proc=cloudflared_proc, holder=tunnel_url_holder) -> None:
+            assert proc is not None and proc.stdout is not None
+            for line in proc.stdout:
+                clean = line.strip()
+                match = TUNNEL_REGEX.search(clean)
+                if match and not holder:
+                    holder.append(match.group(0))
+                elif "ERR" in clean or "failed" in clean.lower():
+                    log(f"cloudflared: {clean[:140]}")
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+
+        deadline = time.time() + 90
+        url = ""
+        while time.time() < deadline:
+            if tunnel_url_holder:
+                url = tunnel_url_holder[0]
+                log(f"Tunnel assigned: {url}")
+                break
+            if cloudflared_proc.poll() is not None:
+                log(f"cloudflared exited unexpectedly on attempt {attempt}/{max_attempts}.")
+                break
+            time.sleep(0.5)
+
+        if url and wait_for_public_tunnel(url, timeout_seconds=45, poll_interval=2.0):
+            current_tunnel_url = url
+            log(f"Tunnel ready & publicly reachable: {url}")
+            return url
+
+        log(f"Tunnel attempt {attempt}/{max_attempts} failed public readiness check; restarting cloudflared...")
+        _stop_cloudflared()
+        time.sleep(2)
+
+    raise RuntimeError("trycloudflare.com tunnel failed public DNS/HTTP 200 verification after 2 attempts.")
+
+
+def register_with_worker(tunnel_url: str, pulled_models: list[str], is_tunnel_restart: bool = False) -> bool:
+    global active_run_token
+    reg_payload = {
+        "tunnelUrl": f"{tunnel_url}/v1",
+        "modelId": MODEL_ID,
+        "models": pulled_models,
+        "idleTimeoutMinutes": IDLE_TIMEOUT_MINUTES,
+        "runToken": active_run_token,
+        "notebookSlug": NOTEBOOK_SLUG,
+        "gpuTier": GPU_TIER,
+        "tier": TIER_ID,
+        "source": "manual_cell",
+        "isTunnelRestart": is_tunnel_restart,
+    }
+    try:
+        reg_res = post_webhook("/api/internal/kaggle-register", reg_payload)
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        log(f"ERROR: Worker rejected tunnel registration (HTTP {exc.code}): {body}")
+        return False
+    except Exception as exc:
+        log(f"ERROR: Worker tunnel registration request failed: {exc}")
+        return False
+
+    if reg_res.get("stop") is True or reg_res.get("action") == "stop":
+        log(f"Registration stopped/superseded by Worker: {reg_res}")
+        cleanup_and_exit("Superseded by newer GPU run", 0)
+        return False
+
+    if (
+        reg_res.get("ok") is not True
+        or reg_res.get("accepted") is False
+        or reg_res.get("ignored") is True
+    ):
+        log(f"WARNING: Worker did NOT accept tunnel registration: {reg_res}")
+        return False
+
+    returned_token = reg_res.get("runToken")
+    if isinstance(returned_token, str) and returned_token.strip():
+        active_run_token = returned_token.strip()
+
+    report_stage("online", f"Dual-T4 32K online at {tunnel_url}/v1")
+    log(f"Registered live tunnel ({MODEL_ID}) with AskJimmy Worker: {tunnel_url}/v1")
+    return True
 
 
 def main() -> None:
@@ -418,23 +535,10 @@ def main() -> None:
         install_dependencies()
         start_ollama()
         pulled_models = pull_32b_model()
-        tunnel_url = start_cloudflared()
+        tunnel_url = start_cloudflared(max_attempts=2)
 
-        reg_payload = {
-            "tunnelUrl": f"{tunnel_url}/v1",
-            "modelId": MODEL_ID,
-            "models": pulled_models,
-            "idleTimeoutMinutes": IDLE_TIMEOUT_MINUTES,
-            "runToken": RUN_TOKEN,
-            "notebookSlug": NOTEBOOK_SLUG,
-            "gpuTier": GPU_TIER,
-            "tier": TIER_ID,
-        }
-        reg_res = post_webhook("/api/internal/kaggle-register", reg_payload)
-        if reg_res.get("stop") is True or reg_res.get("action") == "stop":
-            cleanup_and_exit("Superseded by newer GPU run", 0)
-        report_stage("online", f"Dual-T4 32K online at {tunnel_url}/v1")
-        log(f"ONLINE! Registered {MODEL_ID} at {tunnel_url}/v1 with AskJimmy.")
+        if not register_with_worker(tunnel_url, pulled_models, is_tunnel_restart=False):
+            raise RuntimeError("Worker did not accept live tunnel registration.")
 
         while True:
             time.sleep(HEARTBEAT_INTERVAL_SECONDS)
@@ -447,7 +551,11 @@ def main() -> None:
                 cleanup_and_exit("Ollama process exited unexpectedly", 1)
 
             if cloudflared_proc and cloudflared_proc.poll() is not None:
-                cleanup_and_exit("cloudflared process exited unexpectedly", 1)
+                log("cloudflared exited while Ollama is still alive — auto-restarting tunnel...")
+                tunnel_url = start_cloudflared(max_attempts=2)
+                if not register_with_worker(tunnel_url, pulled_models, is_tunnel_restart=True):
+                    cleanup_and_exit("Failed to re-register restarted cloudflared tunnel", 1)
+                continue
 
             try:
                 hb = post_webhook(
@@ -455,7 +563,7 @@ def main() -> None:
                     {
                         "tunnelUrl": f"{tunnel_url}/v1",
                         "modelId": MODEL_ID,
-                        "runToken": RUN_TOKEN,
+                        "runToken": active_run_token,
                         "notebookSlug": NOTEBOOK_SLUG,
                         "gpuTier": GPU_TIER,
                         "tier": TIER_ID,

@@ -401,6 +401,16 @@ describe('Per-User Kaggle Pairing Token & Zero-Heartbeat Auto-Connect Cell', () 
     expect(cell).not.toContain('/api/internal/kaggle-heartbeat');
     expect(cell).not.toContain('/api/internal/kaggle-stage');
     expect(cell).not.toContain('X-Kaggle-Secret');
+
+    // Public DNS readiness gate & explicit registration response checking
+    expect(cell).toContain('def wait_for_public_tunnel(');
+    expect(cell).toContain('timeout_seconds=45');
+    expect(cell).toContain('poll_interval=2.0');
+    expect(cell).toContain('isinstance(payload.get("data"), list)');
+    expect(cell).toContain('def start_tunnel(max_attempts: int = 2)');
+    expect(cell).toContain('reg_res.get("ok") is not True');
+    expect(cell).toContain('reg_res.get("connected") is not True');
+    expect(cell).toContain('reg_res.get("ignored") is True');
   });
 
   it('generates 14B personal cell with 16384 ctx and REQUIRE_DUAL_T4 = False', () => {

@@ -5,10 +5,16 @@ import {
   DEFAULT_FAST_14B_MODEL,
   DEFAULT_FAST_14B_SLUG,
   DEFAULT_KAGGLE_NOTEBOOK_CONFIG,
+  evaluateKaggleHeartbeat,
+  evaluateKaggleRegister,
+  evaluateKaggleUnregister,
+  formatKaggleUpstreamError,
   generateKaggle32bAutoConnectCell,
   generateKaggleGpuScript,
   isDowngradedModelFor32b,
   isDualT4ModelId,
+  isRetryableKaggleStatus,
+  isSameTunnelUrl,
   migrateDual32bModelId,
   normalizeKaggleSlug,
   resolveKaggleTierConfig,
@@ -415,6 +421,7 @@ function buildKaggleStatusPayload(runtime: KaggleRuntimeInfo, now = Date.now()) 
     kernelSlug: runtime.kernelSlug || null,
     stage: runtime.stage || null,
     kaggleKernelStatus: runtime.kaggleKernelStatus || null,
+    tunnelUrl: effectiveState === 'online' && runtime.tunnelUrl ? runtime.tunnelUrl : null,
     error: error || null,
   };
 }
@@ -1020,6 +1027,8 @@ export default {
           notebookSlug?: string;
           gpuTier?: KaggleAcceleratorTier;
           tier?: KaggleTierId;
+          source?: string;
+          isTunnelRestart?: boolean;
         };
         let validatedUrl = '';
         try {
@@ -1039,20 +1048,62 @@ export default {
           loadAdminState(env),
         ]);
         const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
-        const superseded = [...(runtime.supersededRunTokens || [])];
-        if (incomingToken && superseded.includes(incomingToken)) {
+        const isSupersededCandidate =
+          Boolean(incomingToken) && (runtime.supersededRunTokens || []).includes(incomingToken);
+
+        // Quick liveness probe only if a superseded token tries to register a brand-new tunnel URL
+        let existingTunnelReachable: boolean | undefined;
+        if (
+          isSupersededCandidate &&
+          !body.isTunnelRestart &&
+          isKaggleOnlineAndFresh(runtime, now) &&
+          !isSameTunnelUrl(runtime.tunnelUrl, validatedUrl)
+        ) {
+          try {
+            const existingModelsUrl = runtime.tunnelUrl.endsWith('/v1')
+              ? `${runtime.tunnelUrl}/models`
+              : `${runtime.tunnelUrl}/v1/models`;
+            const probeRes = await fetch(existingModelsUrl, {
+              headers: {
+                Authorization: 'Bearer ollama',
+                'User-Agent': 'Jimmy-Worker-Probe/1.0',
+              },
+              signal: AbortSignal.timeout(4000),
+            });
+            existingTunnelReachable = probeRes.ok;
+          } catch {
+            existingTunnelReachable = false;
+          }
+        }
+
+        const decision = evaluateKaggleRegister(runtime, {
+          tunnelUrl: validatedUrl,
+          runToken: incomingToken,
+          source: typeof body.source === 'string' ? body.source.trim() : undefined,
+          isTunnelRestart: Boolean(body.isTunnelRestart),
+          existingTunnelReachable,
+          now,
+          heartbeatTtlMs: KAGGLE_HEARTBEAT_TTL_MS,
+          newRunTokenFallback: crypto.randomUUID(),
+        });
+
+        if (!decision.accepted) {
           return jsonResponse(
-            { ok: false, action: 'stop', stop: true, reason: 'superseded' },
+            {
+              ok: false,
+              accepted: false,
+              ignored: decision.ignored,
+              action: decision.stop ? 'stop' : 'ignored',
+              stop: decision.stop,
+              reason: decision.reason || 'superseded',
+            },
             200,
             origin,
             env
           );
         }
-        // If a brand-new runToken registers, supersede the previous active runToken atomically
-        if (incomingToken && runtime.activeRunToken && runtime.activeRunToken !== incomingToken) {
-          superseded.push(runtime.activeRunToken);
-        }
-        const boundedSuperseded = superseded.slice(-20);
+
+        const boundedSuperseded = decision.nextSupersededRunTokens;
 
         const activeModelId =
           (typeof body.modelId === 'string' && body.modelId.trim()) ||
@@ -1124,20 +1175,17 @@ export default {
           activeModelId: activeModelId || activeModels[0] || '',
           activeModels,
           idleTimeoutMinutes,
-          startedAt:
-            incomingToken && runtime.activeRunToken !== incomingToken
-              ? now
-              : runtime.startedAt || now,
+          startedAt: decision.resetStartedAt ? now : runtime.startedAt || now,
           registeredAt: now,
           lastHeartbeat: now,
           lastActivity: now,
           stopRequested: false,
-          activeRunToken: incomingToken || '',
+          activeRunToken: decision.effectiveRunToken,
           supersededRunTokens: boundedSuperseded,
           stage:
             gpuTier === 'dual-t4'
               ? 'Online (Dual-T4 32K)'
-              : incomingToken
+              : decision.effectiveRunToken
                 ? 'Online (14B Fast)'
                 : 'Online (Manual Run)',
           kaggleKernelStatus: 'running',
@@ -1152,12 +1200,14 @@ export default {
         return jsonResponse(
           {
             ok: true,
+            accepted: true,
             status: 'online',
             state: 'online',
             tier,
             notebookSlug,
             gpuTier,
             tunnelUrl: validatedUrl,
+            runToken: decision.effectiveRunToken,
             models: activeModels,
           },
           200,
@@ -1247,13 +1297,17 @@ export default {
         const now = Date.now();
         const runtime = await loadKaggleRuntime(env);
         const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
-        if (incomingToken && (runtime.supersededRunTokens || []).includes(incomingToken)) {
+        const hbDecision = evaluateKaggleHeartbeat(runtime, {
+          runToken: incomingToken,
+          tunnelUrl: typeof body.tunnelUrl === 'string' ? body.tunnelUrl : undefined,
+        });
+        if (!hbDecision.allowUpdate) {
           return jsonResponse(
             {
               status: 'stop',
               action: 'stop',
               stop: true,
-              reason: 'superseded',
+              reason: hbDecision.reason || 'superseded',
               idleSeconds: 0,
               idleTimeoutSeconds: (runtime.idleTimeoutMinutes || 15) * 60,
             },
@@ -1266,11 +1320,13 @@ export default {
         if (typeof body.tunnelUrl === 'string' && body.tunnelUrl.trim()) {
           try {
             const validTunnel = validateKaggleTunnelUrl(body.tunnelUrl);
-            runtime.tunnelUrl = validTunnel;
-            if (!runtime.stopRequested && runtime.state !== 'stopping') {
-              runtime.state = 'online';
-              runtime.stage = runtime.stage || 'Online';
-              runtime.registeredAt = runtime.registeredAt || now;
+            if (!runtime.tunnelUrl || isSameTunnelUrl(runtime.tunnelUrl, validTunnel)) {
+              runtime.tunnelUrl = validTunnel;
+              if (!runtime.stopRequested && runtime.state !== 'stopping') {
+                runtime.state = 'online';
+                runtime.stage = runtime.stage || 'Online';
+                runtime.registeredAt = runtime.registeredAt || now;
+              }
             }
           } catch {
             // Ignore invalid tunnelUrl in heartbeat
@@ -1297,7 +1353,7 @@ export default {
           Math.floor((now - (runtime.lastActivity || runtime.registeredAt || now)) / 1000)
         );
         const idleTimeoutSeconds = (runtime.idleTimeoutMinutes || 15) * 60;
-        const shouldStop = runtime.stopRequested || runtime.state === 'stopping';
+        const shouldStop = hbDecision.stop;
 
         return jsonResponse(
           {
@@ -1317,16 +1373,22 @@ export default {
         const body = (await request.json().catch(() => ({}))) as {
           reason?: string;
           runToken?: string;
+          tunnelUrl?: string;
         };
         const runtime = await loadKaggleRuntime(env);
         const incomingToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
-        // Do not let a superseded run's cleanup overwrite a newer active run
-        if (
-          incomingToken &&
-          ((runtime.supersededRunTokens || []).includes(incomingToken) ||
-            (runtime.activeRunToken && incomingToken !== runtime.activeRunToken))
-        ) {
-          return jsonResponse({ ok: true, ignored: true }, 200, origin, env);
+        const unregDecision = evaluateKaggleUnregister(runtime, {
+          runToken: incomingToken,
+          tunnelUrl: typeof body.tunnelUrl === 'string' ? body.tunnelUrl : undefined,
+        });
+        // Do not let a superseded or stale run's cleanup overwrite a newer active tunnel
+        if (!unregDecision.shouldOffline) {
+          return jsonResponse(
+            { ok: true, ignored: true, reason: unregDecision.reason || 'stale' },
+            200,
+            origin,
+            env
+          );
         }
 
         const updated: KaggleRuntimeInfo = {
@@ -2034,6 +2096,7 @@ export default {
                 tierId: resolved.tierId,
                 notebookSlug: resolved.notebookSlug,
                 requireDualT4: false,
+                source: 'manual_cell',
               });
 
         return jsonResponse(
@@ -2150,6 +2213,7 @@ export default {
           tierId: resolved.tierId,
           notebookSlug,
           requireDualT4: resolved.tierId === 'uncensored_32b',
+          source: 'api_push',
         });
 
         const machineShape = resolved.machineShape;
@@ -2529,8 +2593,15 @@ export default {
         body: upstreamBody,
       });
 
-      if (upstreamRes.status === 502 || upstreamRes.status === 503) {
-        await new Promise((r) => setTimeout(r, 250));
+      const shouldRetry =
+        model.provider === 'kaggle'
+          ? isRetryableKaggleStatus(upstreamRes.status)
+          : upstreamRes.status === 502 || upstreamRes.status === 503;
+
+      if (shouldRetry) {
+        const retryDelayMs = upstreamRes.status === 530 ? 1500 : 250;
+        await upstreamRes.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, retryDelayMs));
         upstreamRes = await fetch(upstreamUrl, {
           method: 'POST',
           headers: upstreamHeaders,
@@ -2549,12 +2620,11 @@ export default {
 
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
-        return jsonResponse(
-          { error: `Upstream ${model.provider} error (${upstreamRes.status}): ${errText.slice(0, 200)}` },
-          upstreamRes.status,
-          origin,
-          env
-        );
+        const errorMsg =
+          model.provider === 'kaggle'
+            ? formatKaggleUpstreamError(upstreamRes.status, errText)
+            : `Upstream ${model.provider} error (${upstreamRes.status}): ${errText.slice(0, 200)}`;
+        return jsonResponse({ error: errorMsg }, upstreamRes.status, origin, env);
       }
 
       if (!upstreamRes.body) {

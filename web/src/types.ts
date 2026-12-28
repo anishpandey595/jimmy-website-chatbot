@@ -216,6 +216,7 @@ export interface KaggleGpuStatusResponse {
   kernelSlug: string | null;
   stage?: string | null;
   kaggleKernelStatus?: string | null;
+  tunnelUrl?: string | null;
   error: string | null;
 }
 
