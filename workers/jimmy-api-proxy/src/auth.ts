@@ -257,9 +257,16 @@ async function readSession(
   };
 
   const fromCookie = await tryValidate(cookieBlob, 'cookie');
-  if (fromCookie) return fromCookie;
-
   const fromHeader = await tryValidate(headerBlob, 'header');
+
+  // If both cookie and X-Jimmy-Session header are valid, prefer the fresher session
+  // (prevents a stale third-party cookie from Account A shadowing a fresh Account B header session).
+  if (fromCookie && fromHeader) {
+    return (fromHeader.session.updatedAt || 0) > (fromCookie.session.updatedAt || 0)
+      ? fromHeader
+      : fromCookie;
+  }
+  if (fromCookie) return fromCookie;
   if (fromHeader) return fromHeader;
 
   return { session: null, mode: 'none', hadCredential: Boolean(cookieBlob || headerBlob) };
@@ -438,6 +445,16 @@ export async function handleAuthRoute(
     }
 
     const { session: existing } = await readSession(request, cookieSecret, env.JIMMY_KV);
+    // If switching directly from Account A to Account B without explicit Sign Out,
+    // immediately revoke Account A's old ephemeral browser session in KV.
+    if (
+      existing?.sessionId &&
+      env.JIMMY_KV &&
+      normalizedEmail &&
+      existing.user?.email?.toLowerCase() !== normalizedEmail
+    ) {
+      await env.JIMMY_KV.delete(`${OAUTH_SESSION_PREFIX}${existing.sessionId}`).catch(() => undefined);
+    }
     const sameUserExistingRt =
       existing &&
       normalizedEmail &&

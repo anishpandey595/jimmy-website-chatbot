@@ -67,6 +67,7 @@ export function App() {
     folders,
     activeChat,
     activeChatId,
+    activeScope,
     setActiveChatId,
     googleToken,
     workerUser,
@@ -100,6 +101,7 @@ export function App() {
     handleSignOut,
     handleSyncToDrive,
     handleRestoreFromDrive,
+    handleResetDriveBackup,
     exportLocalBackupPayload,
     importLocalBackupPayload,
     refreshWorkerUser,
@@ -1033,6 +1035,8 @@ export function App() {
         onSyncDrive={() => void handleSyncToDrive()}
         onRestoreDrive={() => void handleRestoreFromDrive()}
         onClearChats={clearAllChats}
+        onResetDriveBackup={handleResetDriveBackup}
+        activeScope={activeScope}
         onExportJsonBackup={exportLocalBackupPayload}
         onImportJsonBackup={importLocalBackupPayload}
       />

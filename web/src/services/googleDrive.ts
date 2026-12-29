@@ -8,6 +8,15 @@ import {
   type MessageArtifact,
   type UserProfile,
 } from '../types';
+import {
+  canMergeLocalWithCloud,
+  canUploadWorkspaceToDrive,
+  normalizeAccountEmail,
+  normalizeAccountScope,
+  readScopedItem,
+  SCOPED_KEY_NAMES,
+  writeScopedItem,
+} from './accountStorage';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid profile email';
 const BACKUP_FOLDER_NAME = 'Jimmy_AI_Backups';
@@ -60,12 +69,97 @@ export class GoogleSessionExpiredError extends Error {
   }
 }
 
+export class CrossAccountBlockedError extends Error {
+  constructor(
+    message = 'Blocked cross-account Drive sync due to owner or auth-epoch mismatch.'
+  ) {
+    super(message);
+    this.name = 'CrossAccountBlockedError';
+  }
+}
+
 let gisScriptPromise: Promise<void> | null = null;
 let inflightRefreshPromise: Promise<string> | null = null;
 let inflightFolderPromise: Promise<string> | null = null;
+let inflightFolderScope: string | null = null;
 let inflightSyncPromise: Promise<number> | null = null;
 let cachedServerAuthEnabled: boolean | null = null;
 let inflightAuthStatusPromise: Promise<boolean> | null = null;
+const memoryDriveFolderIds = new Map<string, string>();
+const memoryDriveFileIds = new Map<string, string>();
+
+export function getCachedDriveFolderId(scope: string): string | null {
+  const safeScope = (scope || '').trim();
+  if (!safeScope || safeScope === 'guest') return null;
+  return memoryDriveFolderIds.get(safeScope) || readScopedItem(safeScope, SCOPED_KEY_NAMES.driveFolderId);
+}
+
+export function setCachedDriveFolderId(scope: string, folderId: string | null): void {
+  const safeScope = (scope || '').trim();
+  if (!safeScope || safeScope === 'guest') return;
+  if (folderId) {
+    memoryDriveFolderIds.set(safeScope, folderId);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.driveFolderId, folderId);
+  } else {
+    memoryDriveFolderIds.delete(safeScope);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.driveFolderId, null);
+  }
+}
+
+export function getCachedDriveFileId(scope: string): string | null {
+  const safeScope = (scope || '').trim();
+  if (!safeScope || safeScope === 'guest') return null;
+  return memoryDriveFileIds.get(safeScope) || readScopedItem(safeScope, SCOPED_KEY_NAMES.driveFileId);
+}
+
+export function setCachedDriveFileId(scope: string, fileId: string | null): void {
+  const safeScope = (scope || '').trim();
+  if (!safeScope || safeScope === 'guest') return;
+  if (fileId) {
+    memoryDriveFileIds.set(safeScope, fileId);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.driveFileId, fileId);
+  } else {
+    memoryDriveFileIds.delete(safeScope);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.driveFileId, null);
+  }
+}
+
+export function clearDriveAccountCache(scope?: string): void {
+  if (scope) {
+    const safeScope = scope.trim();
+    memoryDriveFolderIds.delete(safeScope);
+    memoryDriveFileIds.delete(safeScope);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.driveFolderId, null);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.driveFileId, null);
+    writeScopedItem(safeScope, SCOPED_KEY_NAMES.lastSyncedHash, null);
+    if (inflightFolderScope === safeScope) {
+      inflightFolderPromise = null;
+      inflightFolderScope = null;
+    }
+    return;
+  }
+  memoryDriveFolderIds.clear();
+  memoryDriveFileIds.clear();
+  inflightFolderPromise = null;
+  inflightFolderScope = null;
+}
+
+/**
+ * Resets all module-level in-flight Drive promises and cached folder/file IDs
+ * on Sign Out or Account Switch so Account B can NEVER inherit Account A's
+ * in-flight lookups or cached Drive IDs.
+ */
+export function resetDriveSyncRuntimeState(scopeToClear?: string): void {
+  inflightRefreshPromise = null;
+  inflightFolderPromise = null;
+  inflightFolderScope = null;
+  inflightSyncPromise = null;
+  if (scopeToClear) {
+    clearDriveAccountCache(scopeToClear);
+  }
+  memoryDriveFolderIds.clear();
+  memoryDriveFileIds.clear();
+}
 
 export { ENCRYPTED_SESSION_KEY };
 
@@ -634,11 +728,20 @@ async function getDriveAccessToken(clientId: string, interactive: boolean): Prom
   }
 }
 
-async function ensureBackupFolder(token: string, clientId: string): Promise<string> {
-  if (inflightFolderPromise) {
+async function ensureBackupFolder(
+  token: string,
+  clientId: string,
+  scope?: string
+): Promise<string> {
+  if (scope) {
+    const cached = getCachedDriveFolderId(scope);
+    if (cached) return cached;
+  }
+  if (inflightFolderPromise && (!scope || inflightFolderScope === scope)) {
     return inflightFolderPromise;
   }
 
+  inflightFolderScope = scope || null;
   inflightFolderPromise = (async () => {
     const q = encodeURIComponent(
       `name='${BACKUP_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
@@ -653,6 +756,7 @@ async function ensureBackupFolder(token: string, clientId: string): Promise<stri
     }
     const data = (await listRes.json()) as { files?: Array<{ id: string }> };
     if (data.files && data.files.length > 0) {
+      if (scope) setCachedDriveFolderId(scope, data.files[0].id);
       return data.files[0].id;
     }
 
@@ -675,9 +779,11 @@ async function ensureBackupFolder(token: string, clientId: string): Promise<stri
       );
     }
     const created = (await createRes.json()) as { id: string };
+    if (scope) setCachedDriveFolderId(scope, created.id);
     return created.id;
   })().finally(() => {
     inflightFolderPromise = null;
+    inflightFolderScope = null;
   });
 
   return inflightFolderPromise;
@@ -686,7 +792,8 @@ async function ensureBackupFolder(token: string, clientId: string): Promise<stri
 async function findBackupFileId(
   token: string,
   clientId: string,
-  folderId: string
+  folderId: string,
+  scope?: string
 ): Promise<string | null> {
   const q = encodeURIComponent(
     `name='${BACKUP_FILE_NAME}' and '${folderId}' in parents and trashed=false`
@@ -700,7 +807,11 @@ async function findBackupFileId(
     throw new Error(await extractDriveErrorMessage(res, 'Drive backup file lookup failed'));
   }
   const data = (await res.json()) as { files?: Array<{ id: string }> };
-  return data.files?.[0]?.id || null;
+  const fileId = data.files?.[0]?.id || null;
+  if (scope) {
+    setCachedDriveFileId(scope, fileId);
+  }
+  return fileId;
 }
 
 function sanitizeTombstones(
@@ -767,9 +878,11 @@ function sanitizeMessageForBackup(msg: Message): Message {
 
 export function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupPayload {
   const now = Date.now();
+  const normalizedOwner = normalizeAccountEmail(payload.ownerEmail);
   return {
     version: payload.version || 2,
     exportedAt: payload.exportedAt || now,
+    ...(normalizedOwner ? { ownerEmail: normalizedOwner } : {}),
     chats: Array.isArray(payload.chats)
       ? payload.chats.map((c) => ({
           id: c.id,
@@ -798,16 +911,23 @@ export function sanitizeBackupPayload(payload: DriveBackupPayload): DriveBackupP
   };
 }
 
-export function getLastSyncedHash(): string | null {
+export function getLastSyncedHash(scope?: string): string | null {
   try {
+    if (scope) {
+      return readScopedItem(scope, SCOPED_KEY_NAMES.lastSyncedHash);
+    }
     return localStorage.getItem(LAST_SYNCED_HASH_KEY);
   } catch {
     return null;
   }
 }
 
-export function setLastSyncedHash(hash: string | null): void {
+export function setLastSyncedHash(hash: string | null, scope?: string): void {
   try {
+    if (scope) {
+      writeScopedItem(scope, SCOPED_KEY_NAMES.lastSyncedHash, hash);
+      return;
+    }
     if (hash === null) {
       localStorage.removeItem(LAST_SYNCED_HASH_KEY);
     } else {
@@ -857,15 +977,55 @@ export function computePayloadContentHash(payload: DriveBackupPayload): string {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}:${canonical.length}`;
 }
 
+export interface SyncDriveOptions {
+  interactive?: boolean;
+  force?: boolean;
+  expectedOwnerEmail?: string | null;
+  workspaceOwner?: string | null;
+  authEpoch?: number;
+  getCurrentAuthEpoch?: () => number;
+  isSigningOut?: () => boolean;
+}
+
+function assertUploadAllowed(options?: SyncDriveOptions): { scope?: string; ownerEmail?: string } {
+  const expected = normalizeAccountEmail(options?.expectedOwnerEmail);
+  if (!expected) {
+    return {};
+  }
+  const workspaceOwner =
+    options?.workspaceOwner !== undefined ? options.workspaceOwner : expected;
+  const capturedEpoch = options?.authEpoch ?? 0;
+  const activeEpoch = options?.getCurrentAuthEpoch ? options.getCurrentAuthEpoch() : capturedEpoch;
+  const signingOut = options?.isSigningOut ? options.isSigningOut() : false;
+
+  const allowed = canUploadWorkspaceToDrive({
+    workspaceOwner,
+    authenticatedEmail: expected,
+    authEpoch: capturedEpoch,
+    activeEpoch,
+    isSigningOut: signingOut,
+  });
+  if (!allowed) {
+    throw new CrossAccountBlockedError(
+      `Blocked Drive upload: workspace owner (${workspaceOwner || 'none'}) or auth epoch does not match ${expected}.`
+    );
+  }
+  return { scope: normalizeAccountScope(expected), ownerEmail: expected };
+}
+
 export async function syncBackupToDrive(
   clientId: string,
   payload: DriveBackupPayload,
-  options?: { interactive?: boolean; force?: boolean }
+  options?: SyncDriveOptions
 ): Promise<number> {
-  const cleanPayload = sanitizeBackupPayload(payload);
+  const { scope, ownerEmail } = assertUploadAllowed(options);
+  const cleanPayload = sanitizeBackupPayload({
+    ...payload,
+    ...(ownerEmail ? { ownerEmail } : {}),
+  });
   const contentHash = computePayloadContentHash(cleanPayload);
 
-  if (!options?.force && contentHash === getLastSyncedHash()) {
+  if (!options?.force && contentHash === getLastSyncedHash(scope)) {
     return Date.now();
   }
 
@@ -875,13 +1035,19 @@ export async function syncBackupToDrive(
   }
 
   const run = async (): Promise<number> => {
-    if (!options?.force && contentHash === getLastSyncedHash()) {
+    // Re-assert owner & authEpoch after awaiting any previous upload
+    assertUploadAllowed(options);
+    if (!options?.force && contentHash === getLastSyncedHash(scope)) {
       return Date.now();
     }
 
     const token = await getDriveAccessToken(clientId, options?.interactive ?? false);
-    const folderId = await ensureBackupFolder(token, clientId);
-    const existingFileId = await findBackupFileId(token, clientId, folderId);
+    assertUploadAllowed(options);
+    const folderId = await ensureBackupFolder(token, clientId, scope);
+    const existingFileId = await findBackupFileId(token, clientId, folderId, scope);
+
+    // Final hard firewall check right before network write
+    assertUploadAllowed(options);
 
     const metadata = existingFileId
       ? { name: BACKUP_FILE_NAME }
@@ -913,10 +1079,20 @@ export async function syncBackupToDrive(
     });
 
     if (!res.ok) {
+      if (res.status === 404 && scope) {
+        clearDriveAccountCache(scope);
+      }
       throw new Error(await extractDriveErrorMessage(res, 'Drive backup failed'));
     }
 
-    setLastSyncedHash(contentHash);
+    if (scope && !existingFileId) {
+      const created = (await res.json().catch(() => null)) as { id?: string } | null;
+      if (created?.id) {
+        setCachedDriveFileId(scope, created.id);
+      }
+    }
+
+    setLastSyncedHash(contentHash, scope);
     return Date.now();
   };
 
@@ -927,28 +1103,67 @@ export async function syncBackupToDrive(
   return inflightSyncPromise;
 }
 
+export interface RestoreDriveOptions {
+  interactive?: boolean;
+  expectedOwnerEmail?: string | null;
+  localOwnerEmail?: string | null;
+  allowSeedFromLocal?: boolean;
+  authEpoch?: number;
+  getCurrentAuthEpoch?: () => number;
+  isSigningOut?: () => boolean;
+}
+
 export async function restoreBackupFromDrive(
   clientId: string,
   initialPayload?: DriveBackupPayload,
-  options?: { interactive?: boolean }
+  options?: RestoreDriveOptions
 ): Promise<DriveBackupPayload> {
   const interactive = options?.interactive ?? false;
+  const expectedOwner = normalizeAccountEmail(options?.expectedOwnerEmail);
+  const scope = expectedOwner ? normalizeAccountScope(expectedOwner) : undefined;
   const token = await getDriveAccessToken(clientId, interactive);
-  const folderId = await ensureBackupFolder(token, clientId);
-  const fileId = await findBackupFileId(token, clientId, folderId);
+  const folderId = await ensureBackupFolder(token, clientId, scope);
+  const fileId = await findBackupFileId(token, clientId, folderId, scope);
 
-  // Auto-create initial backup cleanly without error when Drive folder is empty
+  // Auto-create initial backup cleanly without error when Drive folder is empty.
+  // CRITICAL: NEVER seed a new account's Drive from local data unless owner explicitly matches.
   if (!fileId) {
+    const canSeed =
+      Boolean(options?.allowSeedFromLocal) &&
+      (!expectedOwner ||
+        canMergeLocalWithCloud({
+          localOwner: options?.localOwnerEmail,
+          targetOwner: expectedOwner,
+        }));
+
     const starter: DriveBackupPayload = sanitizeBackupPayload(
-      initialPayload || {
-        version: 2,
-        exportedAt: Date.now(),
-        chats: [],
-        folders: [],
-        byokSettings: DEFAULT_BYOK_SETTINGS,
-      }
+      canSeed && initialPayload
+        ? { ...initialPayload, ...(expectedOwner ? { ownerEmail: expectedOwner } : {}) }
+        : {
+            version: 2,
+            exportedAt: Date.now(),
+            ...(expectedOwner ? { ownerEmail: expectedOwner } : {}),
+            chats: [],
+            folders: [],
+            byokSettings: DEFAULT_BYOK_SETTINGS,
+            deletedChatIds: {},
+            deletedFolderIds: {},
+          }
     );
-    await syncBackupToDrive(clientId, starter, { interactive });
+
+    if (expectedOwner) {
+      await syncBackupToDrive(clientId, starter, {
+        interactive,
+        force: true,
+        expectedOwnerEmail: expectedOwner,
+        workspaceOwner: expectedOwner,
+        authEpoch: options?.authEpoch,
+        getCurrentAuthEpoch: options?.getCurrentAuthEpoch,
+        isSigningOut: options?.isSigningOut,
+      });
+    } else {
+      await syncBackupToDrive(clientId, starter, { interactive });
+    }
     return starter;
   }
 
@@ -958,6 +1173,9 @@ export async function restoreBackupFromDrive(
     clientId
   );
   if (!res.ok) {
+    if (res.status === 404 && scope) {
+      clearDriveAccountCache(scope);
+    }
     throw new Error(await extractDriveErrorMessage(res, 'Failed to download backup'));
   }
 
@@ -966,6 +1184,47 @@ export async function restoreBackupFromDrive(
     throw new Error('Backup file format is invalid.');
   }
   return parsed;
+}
+
+/**
+ * Overwrites ONLY the currently authenticated user's Google Drive backup with a clean empty payload.
+ * Never touches any other account's Drive.
+ */
+export async function resetDriveBackupForAccount(
+  clientId: string,
+  authenticatedEmail: string,
+  options?: {
+    interactive?: boolean;
+    authEpoch?: number;
+    getCurrentAuthEpoch?: () => number;
+    isSigningOut?: () => boolean;
+  }
+): Promise<number> {
+  const normalized = normalizeAccountEmail(authenticatedEmail);
+  if (!normalized) {
+    throw new CrossAccountBlockedError('Cannot reset Drive backup without a valid signed-in email.');
+  }
+  const scope = normalizeAccountScope(normalized);
+  setLastSyncedHash(null, scope);
+  const emptyPayload: DriveBackupPayload = sanitizeBackupPayload({
+    version: 2,
+    exportedAt: Date.now(),
+    ownerEmail: normalized,
+    chats: [],
+    folders: [],
+    byokSettings: DEFAULT_BYOK_SETTINGS,
+    deletedChatIds: {},
+    deletedFolderIds: {},
+  });
+  return syncBackupToDrive(clientId, emptyPayload, {
+    interactive: options?.interactive ?? true,
+    force: true,
+    expectedOwnerEmail: normalized,
+    workspaceOwner: normalized,
+    authEpoch: options?.authEpoch,
+    getCurrentAuthEpoch: options?.getCurrentAuthEpoch,
+    isSigningOut: options?.isSigningOut,
+  });
 }
 
 export function mergeDriveBackups(

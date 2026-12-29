@@ -335,6 +335,7 @@ export const DEFAULT_BYOK_SETTINGS: ByokSettings = {
 export interface DriveBackupPayload {
   version: number;
   exportedAt: number;
+  ownerEmail?: string;
   chats: ChatSession[];
   folders: Folder[];
   byokSettings: ByokSettings;

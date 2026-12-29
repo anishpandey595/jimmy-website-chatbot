@@ -12,10 +12,35 @@ import {
   type FolderIcon,
   type Message,
   type ModelDefinition,
+  type UserKaggleStatusResponse,
   type UserProfile,
   type WorkerMeResponse,
 } from '../types';
-import { loadChatsFromDB, loadFoldersFromDB, saveChatsToDB, saveFoldersToDB } from '../services/db';
+import {
+  canMergeLocalWithCloud,
+  canUploadWorkspaceToDrive,
+  getActiveWorkspaceOwner,
+  hasLegacyUnscopedStorageKeys,
+  isAccountSwitch,
+  normalizeAccountEmail,
+  normalizeAccountScope,
+  quarantineLegacyUnscopedStorage,
+  readScopedItem,
+  readScopedJson,
+  SCOPED_KEY_NAMES,
+  setActiveWorkspaceOwner,
+  wipeScopeLocalStorage,
+  writeScopedItem,
+  writeScopedJson,
+} from '../services/accountStorage';
+import {
+  clearLegacyUnscopedDB,
+  clearScopeDB,
+  loadChatsFromDB,
+  loadFoldersFromDB,
+  saveChatsToDB,
+  saveFoldersToDB,
+} from '../services/db';
 import {
   computeProactiveRefreshDelayMs,
   deriveAuthSyncStatus,
@@ -27,6 +52,7 @@ import {
   clearDriveToken,
   computePayloadContentHash,
   consumeAuthHashFromUrl,
+  CrossAccountBlockedError,
   fetchServerAuthStatus,
   getSavedDriveToken,
   getStoredEncryptedSession,
@@ -35,25 +61,16 @@ import {
   logoutServerSession,
   mergeDriveBackups,
   refreshViaServerCookie,
+  resetDriveBackupForAccount,
+  resetDriveSyncRuntimeState,
   restoreBackupFromDrive,
   setLastSyncedHash,
   signInWithGoogle,
   startServerGoogleLogin,
   syncBackupToDrive,
 } from '../services/googleDrive';
-import {
-  fetchUserKaggleStatus,
-  fetchWorkerMe,
-} from '../services/workerApi';
-import {
-  type UserKaggleStatusResponse,
-} from '../types';
+import { fetchUserKaggleStatus, fetchWorkerMe } from '../services/workerApi';
 
-const BYOK_SETTINGS_KEY = 'jimmy_byok_settings_v2';
-const USER_PROFILE_KEY = 'jimmy_user_profile_v1';
-const LAST_SYNC_KEY = 'jimmy_last_drive_sync';
-const DELETED_CHATS_KEY = 'jimmy_deleted_chats_v1';
-const DELETED_FOLDERS_KEY = 'jimmy_deleted_folders_v1';
 const SYNC_DEBOUNCE_MS = 800;
 
 function generateId(): string {
@@ -63,9 +80,43 @@ function generateId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function loadScopedByokSettings(scope: string): ByokSettings {
+  const parsed = readScopedJson<Partial<ByokSettings> | null>(
+    scope,
+    SCOPED_KEY_NAMES.byokSettings,
+    null
+  );
+  if (!parsed) return { ...DEFAULT_BYOK_SETTINGS, keys: { ...DEFAULT_BYOK_SETTINGS.keys }, kaggleModels: [] };
+  return {
+    ...DEFAULT_BYOK_SETTINGS,
+    ...parsed,
+    keys: { ...DEFAULT_BYOK_SETTINGS.keys, ...(parsed.keys || {}) },
+    kaggleModels: Array.isArray(parsed.kaggleModels) ? parsed.kaggleModels : [],
+  };
+}
+
+function hasIncomingAuthHash(): boolean {
+  if (typeof window === 'undefined') return false;
+  const h = window.location.hash || '';
+  return h.includes('jimmy_auth=');
+}
+
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error';
 
 export function useAppState() {
+  const initialIncomingAuthRef = useRef<boolean>(hasIncomingAuthHash());
+  const initialOwner = useMemo(() => {
+    // If returning from OAuth redirect, do NOT pre-hydrate previous account's workspace
+    if (initialIncomingAuthRef.current) return null;
+    const active = getActiveWorkspaceOwner();
+    if (active) return active;
+    return isGuestModePersisted() ? 'guest' : null;
+  }, []);
+  const initialScope = useMemo(
+    () => (initialOwner ? normalizeAccountScope(initialOwner === 'guest' ? null : initialOwner) : 'guest'),
+    [initialOwner]
+  );
+
   const [chats, setChats] = useState<ChatSession[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [dbLoaded, setDbLoaded] = useState(false);
@@ -81,60 +132,46 @@ export function useAppState() {
   const [guestOptIn, setGuestOptIn] = useState<boolean>(() => isGuestModePersisted());
   const [tokenExpiresInSec, setTokenExpiresInSec] = useState<number>(3600);
 
-  const [byokSettings, setByokSettings] = useState<ByokSettings>(() => {
-    try {
-      const raw = localStorage.getItem(BYOK_SETTINGS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<ByokSettings>;
-        return {
-          ...DEFAULT_BYOK_SETTINGS,
-          ...parsed,
-          keys: { ...DEFAULT_BYOK_SETTINGS.keys, ...(parsed.keys || {}) },
-          kaggleModels: Array.isArray(parsed.kaggleModels) ? parsed.kaggleModels : [],
-        };
-      }
-    } catch {
-      // Ignore
-    }
-    return DEFAULT_BYOK_SETTINGS;
-  });
+  const [byokSettings, setByokSettings] = useState<ByokSettings>(() =>
+    initialOwner ? loadScopedByokSettings(initialScope) : DEFAULT_BYOK_SETTINGS
+  );
 
   const [userProfile, setUserProfile] = useState<UserProfile>(() => {
-    try {
-      const raw = localStorage.getItem(USER_PROFILE_KEY);
-      if (raw) return JSON.parse(raw) as UserProfile;
-    } catch {
-      // Ignore
+    if (initialOwner && initialOwner !== 'guest') {
+      const stored = readScopedJson<UserProfile | null>(
+        initialScope,
+        SCOPED_KEY_NAMES.userProfile,
+        null
+      );
+      if (stored && normalizeAccountEmail(stored.email) === initialOwner) {
+        return stored;
+      }
     }
     return { mode: 'guest', name: 'Guest' };
   });
 
+  const activeScope = useMemo(
+    () => normalizeAccountScope(userProfile.mode === 'google' ? userProfile.email : null),
+    [userProfile.mode, userProfile.email]
+  );
+
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncRevision, setSyncRevision] = useState(0);
-  const [deletedChatIds, setDeletedChatIds] = useState<Record<string, number>>(() => {
-    try {
-      const raw = localStorage.getItem(DELETED_CHATS_KEY);
-      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
-    } catch {
-      return {};
-    }
-  });
-  const [deletedFolderIds, setDeletedFolderIds] = useState<Record<string, number>>(() => {
-    try {
-      const raw = localStorage.getItem(DELETED_FOLDERS_KEY);
-      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [deletedChatIds, setDeletedChatIds] = useState<Record<string, number>>(() =>
+    initialOwner
+      ? readScopedJson<Record<string, number>>(initialScope, SCOPED_KEY_NAMES.deletedChats, {})
+      : {}
+  );
+  const [deletedFolderIds, setDeletedFolderIds] = useState<Record<string, number>>(() =>
+    initialOwner
+      ? readScopedJson<Record<string, number>>(initialScope, SCOPED_KEY_NAMES.deletedFolders, {})
+      : {}
+  );
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => {
-    try {
-      const raw = localStorage.getItem(LAST_SYNC_KEY);
-      return raw ? Number(raw) : null;
-    } catch {
-      return null;
-    }
+    if (!initialOwner) return null;
+    const raw = readScopedItem(initialScope, SCOPED_KEY_NAMES.lastSyncAt);
+    return raw ? Number(raw) : null;
   });
 
   const latestStateRef = useRef({
@@ -151,6 +188,13 @@ export function useAppState() {
     deletedChatIds,
     deletedFolderIds,
   };
+
+  const userProfileRef = useRef<UserProfile>(userProfile);
+  userProfileRef.current = userProfile;
+
+  // Normalized email of the currently loaded in-memory workspace, 'guest', or null
+  const workspaceOwnerRef = useRef<string | null>(initialOwner);
+  const isSwitchingAccountRef = useRef(false);
 
   const startupSyncAttemptedRef = useRef(false);
   const hashCapturedRef = useRef(false);
@@ -180,23 +224,28 @@ export function useAppState() {
   }, []);
 
   const markDirty = useCallback(() => {
-    if (isApplyingCloudStateRef.current) return;
+    if (isApplyingCloudStateRef.current || isSwitchingAccountRef.current) return;
     setSyncRevision((r) => r + 1);
   }, []);
 
-  const recordSyncSuccess = useCallback((ts: number) => {
+  const recordSyncSuccess = useCallback((ts: number, scopeOverride?: string) => {
+    const scope =
+      scopeOverride ||
+      normalizeAccountScope(
+        userProfileRef.current.mode === 'google' ? userProfileRef.current.email : null
+      );
     setLastSyncedAt(ts);
     setSyncStatus('synced');
     setSyncError(null);
     setSessionExpired(false);
-    try {
-      localStorage.setItem(LAST_SYNC_KEY, String(ts));
-    } catch {
-      // Ignore
-    }
+    writeScopedItem(scope, SCOPED_KEY_NAMES.lastSyncAt, String(ts));
   }, []);
 
   const recordSyncFailure = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof CrossAccountBlockedError) {
+      // Hard firewall blocked a stale/cross-account upload; do not surface as Drive error
+      return;
+    }
     if (err instanceof GoogleSessionExpiredError) {
       setSessionExpired(true);
     }
@@ -204,67 +253,216 @@ export function useAppState() {
     setSyncError(err instanceof Error ? err.message : fallback);
   }, []);
 
-  // Persist tombstones to localStorage
+  // Persist tombstones strictly to the active account's scoped localStorage
   useEffect(() => {
-    try {
-      localStorage.setItem(DELETED_CHATS_KEY, JSON.stringify(deletedChatIds));
-    } catch {
-      // Ignore
-    }
-  }, [deletedChatIds]);
+    if (!dbLoaded || isSwitchingAccountRef.current || isSigningOutRef.current) return;
+    if (!workspaceOwnerRef.current) return;
+    writeScopedJson(activeScope, SCOPED_KEY_NAMES.deletedChats, deletedChatIds);
+  }, [deletedChatIds, activeScope, dbLoaded]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(DELETED_FOLDERS_KEY, JSON.stringify(deletedFolderIds));
-    } catch {
-      // Ignore
-    }
-  }, [deletedFolderIds]);
+    if (!dbLoaded || isSwitchingAccountRef.current || isSigningOutRef.current) return;
+    if (!workspaceOwnerRef.current) return;
+    writeScopedJson(activeScope, SCOPED_KEY_NAMES.deletedFolders, deletedFolderIds);
+  }, [deletedFolderIds, activeScope, dbLoaded]);
 
-  // Load chats & folders from IndexedDB on mount
+  // Load chats & folders strictly from the initial scope's IndexedDB on mount
   useEffect(() => {
     let active = true;
-    Promise.all([loadChatsFromDB(), loadFoldersFromDB()]).then(([dbChats, dbFolders]) => {
-      if (!active) return;
-      isApplyingCloudStateRef.current = true;
-      setChats(dbChats);
-      setFolders(dbFolders);
+    // If returning from OAuth redirect, skip pre-loading previous account's DB;
+    // startup bootstrap will authenticate first, purge any mismatch, and hydrate cleanly.
+    if (initialIncomingAuthRef.current || !initialOwner) {
       setDbLoaded(true);
-      queueMicrotask(() => {
-        isApplyingCloudStateRef.current = false;
-      });
-    });
+      return () => {
+        active = false;
+      };
+    }
+
+    Promise.all([loadChatsFromDB(initialScope), loadFoldersFromDB(initialScope)]).then(
+      ([dbChats, dbFolders]) => {
+        if (!active) return;
+        isApplyingCloudStateRef.current = true;
+        setChats(dbChats);
+        setFolders(dbFolders);
+        latestStateRef.current = {
+          ...latestStateRef.current,
+          chats: dbChats,
+          folders: dbFolders,
+        };
+        setDbLoaded(true);
+        queueMicrotask(() => {
+          isApplyingCloudStateRef.current = false;
+        });
+      }
+    );
     return () => {
       active = false;
     };
-  }, []);
+  }, [initialOwner, initialScope]);
 
-  // Persist chats & folders to IndexedDB
+  // Persist chats & folders strictly to the active account's scoped IndexedDB
   useEffect(() => {
-    if (!dbLoaded) return;
-    void saveChatsToDB(chats);
-  }, [chats, dbLoaded]);
-
-  useEffect(() => {
-    if (!dbLoaded) return;
-    void saveFoldersToDB(folders);
-  }, [folders, dbLoaded]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(BYOK_SETTINGS_KEY, JSON.stringify(byokSettings));
-    } catch {
-      // Ignore
-    }
-  }, [byokSettings]);
+    if (!dbLoaded || isSwitchingAccountRef.current || isSigningOutRef.current) return;
+    if (!workspaceOwnerRef.current) return;
+    const expectedScope = normalizeAccountScope(
+      workspaceOwnerRef.current === 'guest' ? null : workspaceOwnerRef.current
+    );
+    if (expectedScope !== activeScope) return;
+    void saveChatsToDB(chats, activeScope);
+  }, [chats, dbLoaded, activeScope]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(userProfile));
-    } catch {
-      // Ignore
+    if (!dbLoaded || isSwitchingAccountRef.current || isSigningOutRef.current) return;
+    if (!workspaceOwnerRef.current) return;
+    const expectedScope = normalizeAccountScope(
+      workspaceOwnerRef.current === 'guest' ? null : workspaceOwnerRef.current
+    );
+    if (expectedScope !== activeScope) return;
+    void saveFoldersToDB(folders, activeScope);
+  }, [folders, dbLoaded, activeScope]);
+
+  useEffect(() => {
+    if (!dbLoaded || isSwitchingAccountRef.current || isSigningOutRef.current) return;
+    if (!workspaceOwnerRef.current) return;
+    writeScopedJson(activeScope, SCOPED_KEY_NAMES.byokSettings, byokSettings);
+  }, [byokSettings, activeScope, dbLoaded]);
+
+  useEffect(() => {
+    if (isSwitchingAccountRef.current || isSigningOutRef.current) return;
+    if (userProfile.mode === 'google' && normalizeAccountEmail(userProfile.email)) {
+      const scope = normalizeAccountScope(userProfile.email);
+      writeScopedJson(scope, SCOPED_KEY_NAMES.userProfile, userProfile);
     }
   }, [userProfile]);
+
+  /**
+   * Transitions the local workspace to `nextEmail` (Google account) with strict isolation:
+   * - Detects direct account switch (`prevOwner !== nextEmail`)
+   * - Cancels pending sync timers and resets Drive runtime caches
+   * - Purges in-memory workspace + previous account's local IndexedDB/localStorage cache
+   * - Quarantines any legacy unscoped storage keys/DB so they can NEVER bleed into Account B
+   * - Loads ONLY `nextEmail`'s own scoped local cache (if any)
+   */
+  const prepareAuthenticatedWorkspace = useCallback(
+    async (nextEmailRaw: string): Promise<{ email: string; localMatchesOwner: boolean }> => {
+      const nextEmail = normalizeAccountEmail(nextEmailRaw);
+      if (!nextEmail) {
+        return { email: '', localMatchesOwner: false };
+      }
+
+      const nextScope = normalizeAccountScope(nextEmail);
+      const prevOwner = workspaceOwnerRef.current || getActiveWorkspaceOwner();
+      const hadLegacyKeys = hasLegacyUnscopedStorageKeys();
+      const switched = isAccountSwitch(prevOwner, nextEmail) || prevOwner !== nextEmail;
+
+      isSwitchingAccountRef.current = true;
+      try {
+        if (pendingSyncTimerRef.current !== null) {
+          window.clearTimeout(pendingSyncTimerRef.current);
+          pendingSyncTimerRef.current = null;
+        }
+        hasPendingSyncRef.current = false;
+
+        if (switched || hadLegacyKeys) {
+          hasHydratedCloudRef.current = false;
+          setSyncRevision(0);
+
+          const prevScope =
+            prevOwner && prevOwner !== 'guest'
+              ? normalizeAccountScope(prevOwner)
+              : undefined;
+          resetDriveSyncRuntimeState(prevScope);
+
+          // Immediately wipe in-memory workspace so Account A never flashes or merges into Account B
+          isApplyingCloudStateRef.current = true;
+          setChats([]);
+          setFolders([]);
+          setActiveChatId(null);
+          setDeletedChatIds({});
+          setDeletedFolderIds({});
+          setLastSyncedAt(null);
+          const nextByok = loadScopedByokSettings(nextScope);
+          setByokSettings(nextByok);
+          latestStateRef.current = {
+            chats: [],
+            folders: [],
+            byokSettings: nextByok,
+            deletedChatIds: {},
+            deletedFolderIds: {},
+          };
+
+          // Wipe previous Google account's local cache (its Drive backup remains intact)
+          if (prevOwner && prevOwner !== 'guest' && prevOwner !== nextEmail) {
+            const oldScope = normalizeAccountScope(prevOwner);
+            wipeScopeLocalStorage(oldScope);
+            await clearScopeDB(oldScope);
+          }
+
+          // Quarantine legacy unscoped keys & legacy `jimmy_ai_db` so pre-isolation data NEVER leaks
+          quarantineLegacyUnscopedStorage();
+          await clearLegacyUnscopedDB();
+
+          // Load ONLY nextEmail's own scoped local cache (empty on fresh login/switch)
+          const [scopedChats, scopedFolders] = await Promise.all([
+            loadChatsFromDB(nextScope),
+            loadFoldersFromDB(nextScope),
+          ]);
+          const scopedDeletedChats = readScopedJson<Record<string, number>>(
+            nextScope,
+            SCOPED_KEY_NAMES.deletedChats,
+            {}
+          );
+          const scopedDeletedFolders = readScopedJson<Record<string, number>>(
+            nextScope,
+            SCOPED_KEY_NAMES.deletedFolders,
+            {}
+          );
+          const scopedLastSyncRaw = readScopedItem(nextScope, SCOPED_KEY_NAMES.lastSyncAt);
+
+          setChats(scopedChats);
+          setFolders(scopedFolders);
+          setDeletedChatIds(scopedDeletedChats);
+          setDeletedFolderIds(scopedDeletedFolders);
+          setLastSyncedAt(scopedLastSyncRaw ? Number(scopedLastSyncRaw) : null);
+          latestStateRef.current = {
+            chats: scopedChats,
+            folders: scopedFolders,
+            byokSettings: nextByok,
+            deletedChatIds: scopedDeletedChats,
+            deletedFolderIds: scopedDeletedFolders,
+          };
+
+          workspaceOwnerRef.current = nextEmail;
+          setActiveWorkspaceOwner(nextEmail);
+          queueMicrotask(() => {
+            isApplyingCloudStateRef.current = false;
+          });
+
+          // Only allow local merge if this exact account already had its own scoped data
+          // and we did NOT just switch from a different account/guest
+          const localMatchesOwner =
+            !switched &&
+            !hadLegacyKeys &&
+            canMergeLocalWithCloud({ localOwner: nextEmail, targetOwner: nextEmail });
+          return { email: nextEmail, localMatchesOwner };
+        }
+
+        workspaceOwnerRef.current = nextEmail;
+        setActiveWorkspaceOwner(nextEmail);
+        return {
+          email: nextEmail,
+          localMatchesOwner: canMergeLocalWithCloud({
+            localOwner: prevOwner,
+            targetOwner: nextEmail,
+            hasLegacyUnscopedData: hadLegacyKeys,
+          }),
+        };
+      } finally {
+        isSwitchingAccountRef.current = false;
+      }
+    },
+    []
+  );
 
   const refreshWorkerUser = useCallback(async (tokenOverride?: string) => {
     const epoch = authEpochRef.current;
@@ -295,8 +493,6 @@ export function useAppState() {
       }));
       return me;
     } catch {
-      // Preserve previously hydrated workerUser (and admin role) on transient network blips;
-      // only explicit sign-out or missing token clears workerUser.
       return null;
     }
   }, []);
@@ -311,7 +507,6 @@ export function useAppState() {
       }
     };
     const onExpired = () => {
-      // NEVER drop into Reconnect Google during or after an intentional Sign Out
       if (isSigningOutRef.current || !getSavedDriveToken()) return;
       setSessionExpired(true);
     };
@@ -335,6 +530,14 @@ export function useAppState() {
         .then((res) => {
           if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
           if (res?.access_token) {
+            const refreshedEmail = normalizeAccountEmail(res.user?.email);
+            const currentEmail = normalizeAccountEmail(userProfileRef.current.email);
+            // If silent refresh returned a different user (e.g. another tab switched accounts),
+            // do NOT silently apply their token onto Account A's in-memory workspace!
+            if (refreshedEmail && currentEmail && refreshedEmail !== currentEmail) {
+              setSessionExpired(true);
+              return;
+            }
             setGoogleToken(res.access_token);
             setTokenExpiresInSec(res.expires_in);
             setSessionExpired(false);
@@ -415,10 +618,12 @@ export function useAppState() {
   const personalKaggleModels: ModelDefinition[] = useMemo(() => {
     if (!userKaggleStatus?.connected || !userKaggleStatus.tunnelUrl) return [];
     const ids = Array.from(
-      new Set([
-        ...(userKaggleStatus.activeModel ? [userKaggleStatus.activeModel] : []),
-        ...(Array.isArray(userKaggleStatus.models) ? userKaggleStatus.models : []),
-      ].filter(Boolean))
+      new Set(
+        [
+          ...(userKaggleStatus.activeModel ? [userKaggleStatus.activeModel] : []),
+          ...(Array.isArray(userKaggleStatus.models) ? userKaggleStatus.models : []),
+        ].filter(Boolean)
+      )
     );
     return ids.map((id) => {
       const lower = id.toLowerCase();
@@ -455,7 +660,6 @@ export function useAppState() {
       return [...personalKaggleModels, ...adminModels, ...byokSettings.kaggleModels];
     }
 
-    // In BYOK mode, only show models for providers where the user has entered a key
     const configuredByok = DEFAULT_BYOK_MODELS.filter((m) => {
       if (m.provider === 'gemini') return Boolean(byokSettings.keys.gemini.trim());
       if (m.provider === 'groq') return Boolean(byokSettings.keys.groq.trim());
@@ -638,7 +842,15 @@ export function useAppState() {
       const now = Date.now();
       setFolders((prev) => [
         ...prev,
-        { id: generateId(), name: trimmed, color, icon, collapsed: false, createdAt: now, updatedAt: now },
+        {
+          id: generateId(),
+          name: trimmed,
+          color,
+          icon,
+          collapsed: false,
+          createdAt: now,
+          updatedAt: now,
+        },
       ]);
       markDirty();
     },
@@ -683,11 +895,15 @@ export function useAppState() {
     [markDirty]
   );
 
-  const buildCurrentPayload = useCallback((): DriveBackupPayload => {
+  const buildCurrentPayload = useCallback((ownerEmailOverride?: string | null): DriveBackupPayload => {
     const snapshot = latestStateRef.current;
+    const owner = normalizeAccountEmail(
+      ownerEmailOverride !== undefined ? ownerEmailOverride : userProfileRef.current.email
+    );
     return {
       version: 2,
       exportedAt: Date.now(),
+      ...(owner ? { ownerEmail: owner } : {}),
       chats: snapshot.chats,
       folders: snapshot.folders,
       byokSettings: snapshot.byokSettings,
@@ -697,22 +913,113 @@ export function useAppState() {
   }, []);
 
   const fetchAndMergeFromDrive = useCallback(
-    async (interactive = false) => {
+    async (
+      interactive = false,
+      options?: { targetEmail?: string | null; forceCloudOnly?: boolean }
+    ) => {
       const epoch = authEpochRef.current;
+      const authenticatedEmail = normalizeAccountEmail(
+        options?.targetEmail || userProfileRef.current.email
+      );
+      if (!authenticatedEmail) {
+        return;
+      }
+      const targetScope = normalizeAccountScope(authenticatedEmail);
+
       setSyncStatus('syncing');
       setSyncError(null);
       try {
-        const localPayload = buildCurrentPayload();
-        const remote = await restoreBackupFromDrive(GOOGLE_CLIENT_ID, localPayload, { interactive });
+        // HARD Owner-Mismatch Firewall before merging local data with cloud data
+        const allowLocalMerge =
+          !options?.forceCloudOnly &&
+          canMergeLocalWithCloud({
+            localOwner: workspaceOwnerRef.current,
+            targetOwner: authenticatedEmail,
+            hasLegacyUnscopedData: hasLegacyUnscopedStorageKeys(),
+          });
+
+        const cleanEmptyLocal: DriveBackupPayload = {
+          version: 2,
+          exportedAt: Date.now(),
+          ownerEmail: authenticatedEmail,
+          chats: [],
+          folders: [],
+          byokSettings: loadScopedByokSettings(targetScope),
+          deletedChatIds: {},
+          deletedFolderIds: {},
+        };
+
+        if (!allowLocalMerge) {
+          // ABORT merge of local data: clear in-memory chats/folders and switch exclusively to authenticatedEmail
+          isApplyingCloudStateRef.current = true;
+          setChats([]);
+          setFolders([]);
+          setActiveChatId(null);
+          setDeletedChatIds({});
+          setDeletedFolderIds({});
+          latestStateRef.current = {
+            ...latestStateRef.current,
+            chats: [],
+            folders: [],
+            deletedChatIds: {},
+            deletedFolderIds: {},
+          };
+          workspaceOwnerRef.current = authenticatedEmail;
+          setActiveWorkspaceOwner(authenticatedEmail);
+          queueMicrotask(() => {
+            isApplyingCloudStateRef.current = false;
+          });
+        }
+
+        const localPayload = allowLocalMerge
+          ? buildCurrentPayload(authenticatedEmail)
+          : cleanEmptyLocal;
+
+        const remote = await restoreBackupFromDrive(
+          GOOGLE_CLIENT_ID,
+          allowLocalMerge ? localPayload : undefined,
+          {
+            interactive,
+            expectedOwnerEmail: authenticatedEmail,
+            localOwnerEmail: allowLocalMerge ? workspaceOwnerRef.current : null,
+            allowSeedFromLocal: allowLocalMerge,
+            authEpoch: epoch,
+            getCurrentAuthEpoch: () => authEpochRef.current,
+            isSigningOut: () => isSigningOutRef.current,
+          }
+        );
+
         if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
+        if (
+          userProfileRef.current.mode === 'google' &&
+          userProfileRef.current.email &&
+          normalizeAccountEmail(userProfileRef.current.email) !== authenticatedEmail
+        ) {
+          return;
+        }
+
         const { merged, needsUpload } = mergeDriveBackups(localPayload, remote);
+        const stampedMerged: DriveBackupPayload = {
+          ...merged,
+          ownerEmail: authenticatedEmail,
+        };
+
+        workspaceOwnerRef.current = authenticatedEmail;
+        setActiveWorkspaceOwner(authenticatedEmail);
 
         isApplyingCloudStateRef.current = true;
-        setChats(merged.chats);
-        setFolders(merged.folders);
-        setByokSettings(merged.byokSettings);
-        setDeletedChatIds(merged.deletedChatIds || {});
-        setDeletedFolderIds(merged.deletedFolderIds || {});
+        setChats(stampedMerged.chats);
+        setFolders(stampedMerged.folders);
+        setByokSettings(stampedMerged.byokSettings);
+        setDeletedChatIds(stampedMerged.deletedChatIds || {});
+        setDeletedFolderIds(stampedMerged.deletedFolderIds || {});
+        latestStateRef.current = {
+          chats: stampedMerged.chats,
+          folders: stampedMerged.folders,
+          byokSettings: stampedMerged.byokSettings,
+          deletedChatIds: stampedMerged.deletedChatIds || {},
+          deletedFolderIds: stampedMerged.deletedFolderIds || {},
+        };
         queueMicrotask(() => {
           isApplyingCloudStateRef.current = false;
         });
@@ -720,14 +1027,31 @@ export function useAppState() {
         hasHydratedCloudRef.current = true;
 
         let ts: number;
-        if (needsUpload) {
-          ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, merged, { interactive, force: true });
+        if (
+          needsUpload &&
+          canUploadWorkspaceToDrive({
+            workspaceOwner: workspaceOwnerRef.current,
+            authenticatedEmail,
+            authEpoch: epoch,
+            activeEpoch: authEpochRef.current,
+            isSigningOut: isSigningOutRef.current,
+          })
+        ) {
+          ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, stampedMerged, {
+            interactive,
+            force: true,
+            expectedOwnerEmail: authenticatedEmail,
+            workspaceOwner: workspaceOwnerRef.current,
+            authEpoch: epoch,
+            getCurrentAuthEpoch: () => authEpochRef.current,
+            isSigningOut: () => isSigningOutRef.current,
+          });
         } else {
-          setLastSyncedHash(computePayloadContentHash(merged));
+          setLastSyncedHash(computePayloadContentHash(stampedMerged), targetScope);
           ts = Date.now();
         }
         if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
-        recordSyncSuccess(ts);
+        recordSyncSuccess(ts, targetScope);
       } catch (err) {
         isApplyingCloudStateRef.current = false;
         if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
@@ -739,7 +1063,21 @@ export function useAppState() {
 
   const pushCurrentStateToDrive = useCallback(
     async (options?: { interactive?: boolean; force?: boolean }) => {
-      const payload = buildCurrentPayload();
+      const epoch = authEpochRef.current;
+      const authenticatedEmail = normalizeAccountEmail(userProfileRef.current.email);
+      if (
+        !canUploadWorkspaceToDrive({
+          workspaceOwner: workspaceOwnerRef.current,
+          authenticatedEmail,
+          authEpoch: epoch,
+          activeEpoch: authEpochRef.current,
+          isSigningOut: isSigningOutRef.current,
+        })
+      ) {
+        return;
+      }
+
+      const payload = buildCurrentPayload(authenticatedEmail);
       const isLocalEmpty =
         payload.chats.length === 0 &&
         payload.folders.length === 0 &&
@@ -748,16 +1086,28 @@ export function useAppState() {
 
       // Never allow empty local state to overwrite non-empty cloud backups before initial cloud fetch
       if (!hasHydratedCloudRef.current && isLocalEmpty) {
-        await fetchAndMergeFromDrive(options?.interactive ?? false);
+        await fetchAndMergeFromDrive(options?.interactive ?? false, {
+          targetEmail: authenticatedEmail,
+        });
         return;
       }
 
+      const targetScope = normalizeAccountScope(authenticatedEmail);
       setSyncStatus('syncing');
       setSyncError(null);
       try {
-        const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, options);
-        recordSyncSuccess(ts);
+        const ts = await syncBackupToDrive(GOOGLE_CLIENT_ID, payload, {
+          ...options,
+          expectedOwnerEmail: authenticatedEmail,
+          workspaceOwner: workspaceOwnerRef.current,
+          authEpoch: epoch,
+          getCurrentAuthEpoch: () => authEpochRef.current,
+          isSigningOut: () => isSigningOutRef.current,
+        });
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
+        recordSyncSuccess(ts, targetScope);
       } catch (err) {
+        if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
         recordSyncFailure(err, 'Google Drive sync failed.');
       }
     },
@@ -792,16 +1142,29 @@ export function useAppState() {
           });
           if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
           if (refreshed?.access_token) {
+            const nextEmail = normalizeAccountEmail(refreshed.user?.email);
+            const prep = nextEmail
+              ? await prepareAuthenticatedWorkspace(nextEmail)
+              : { email: '', localMatchesOwner: false };
+            if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
+
             setServerAuthEnabled(true);
             setGoogleToken(refreshed.access_token);
             setTokenExpiresInSec(refreshed.expires_in);
             setUserProfile(refreshed.user);
+            userProfileRef.current = refreshed.user;
             setSessionExpired(false);
             setSyncError(null);
             setIsInitializingAuth(false);
+
             await Promise.all([
               refreshWorkerUser(refreshed.access_token),
-              fetchAndMergeFromDrive(false),
+              prep.email
+                ? fetchAndMergeFromDrive(false, {
+                    targetEmail: prep.email,
+                    forceCloudOnly: !prep.localMatchesOwner,
+                  })
+                : Promise.resolve(),
             ]);
             return;
           }
@@ -809,15 +1172,20 @@ export function useAppState() {
 
         // Fallback: if user already had a valid in-session GIS token
         const saved = getSavedDriveToken();
-        if (saved && userProfile.mode === 'google') {
+        if (saved && userProfileRef.current.mode === 'google' && userProfileRef.current.email) {
+          const prep = await prepareAuthenticatedWorkspace(userProfileRef.current.email);
+          if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) return;
           setGoogleToken(saved);
           setSessionExpired(false);
           setIsInitializingAuth(false);
-          await fetchAndMergeFromDrive(false);
+          await fetchAndMergeFromDrive(false, {
+            targetEmail: prep.email,
+            forceCloudOnly: !prep.localMatchesOwner,
+          });
           return;
         }
 
-        if (userProfile.mode === 'google' && !saved) {
+        if (userProfileRef.current.mode === 'google' && !saved) {
           setSessionExpired(true);
         }
       } catch (err) {
@@ -837,7 +1205,7 @@ export function useAppState() {
     if (!dbLoaded || userProfile.mode !== 'google' || syncRevision === 0 || !GOOGLE_CLIENT_ID) {
       return;
     }
-    if (!hasHydratedCloudRef.current) {
+    if (!hasHydratedCloudRef.current || isSwitchingAccountRef.current || isSigningOutRef.current) {
       return;
     }
     hasPendingSyncRef.current = true;
@@ -859,7 +1227,14 @@ export function useAppState() {
   useEffect(() => {
     if (userProfile.mode !== 'google' || !GOOGLE_CLIENT_ID) return;
     const flushPending = () => {
-      if (!hasPendingSyncRef.current || !hasHydratedCloudRef.current) return;
+      if (
+        !hasPendingSyncRef.current ||
+        !hasHydratedCloudRef.current ||
+        isSwitchingAccountRef.current ||
+        isSigningOutRef.current
+      ) {
+        return;
+      }
       if (pendingSyncTimerRef.current !== null) {
         window.clearTimeout(pendingSyncTimerRef.current);
         pendingSyncTimerRef.current = null;
@@ -883,53 +1258,113 @@ export function useAppState() {
   const handleContinueAsGuest = useCallback(() => {
     setGuestModePersisted(true);
     setGuestOptIn(true);
+    workspaceOwnerRef.current = 'guest';
+    setActiveWorkspaceOwner('guest');
     setUserProfile({ mode: 'guest', name: 'Guest' });
+    userProfileRef.current = { mode: 'guest', name: 'Guest' };
+    // Load strictly Guest's own scoped IndexedDB
+    void Promise.all([loadChatsFromDB('guest'), loadFoldersFromDB('guest')]).then(
+      ([guestChats, guestFolders]) => {
+        isApplyingCloudStateRef.current = true;
+        setChats(guestChats);
+        setFolders(guestFolders);
+        setDeletedChatIds(readScopedJson<Record<string, number>>('guest', SCOPED_KEY_NAMES.deletedChats, {}));
+        setDeletedFolderIds(readScopedJson<Record<string, number>>('guest', SCOPED_KEY_NAMES.deletedFolders, {}));
+        setByokSettings(loadScopedByokSettings('guest'));
+        latestStateRef.current = {
+          ...latestStateRef.current,
+          chats: guestChats,
+          folders: guestFolders,
+        };
+        queueMicrotask(() => {
+          isApplyingCloudStateRef.current = false;
+        });
+      }
+    );
   }, []);
 
-  const handleSignInGoogle = useCallback(async (options?: { reconsent?: boolean }) => {
-    setSyncError(null);
-    // Always fetch fresh status so a stale initial `false` can NEVER launch the GIS popup
-    const srvEnabled = await fetchServerAuthStatus(true);
-    setServerAuthEnabled(srvEnabled);
-    if (srvEnabled) {
-      startServerGoogleLogin(Boolean(options?.reconsent));
-      return;
-    }
+  const handleSignInGoogle = useCallback(
+    async (options?: { reconsent?: boolean }) => {
+      setSyncError(null);
+      const srvEnabled = await fetchServerAuthStatus(true);
+      setServerAuthEnabled(srvEnabled);
+      if (srvEnabled) {
+        startServerGoogleLogin(Boolean(options?.reconsent));
+        return;
+      }
 
-    setSyncStatus('syncing');
-    try {
-      const { token, profile } = await signInWithGoogle(GOOGLE_CLIENT_ID);
-      setGoogleToken(token);
-      setSessionExpired(false);
-      setUserProfile(profile);
-      startupSyncAttemptedRef.current = true;
-      await Promise.all([refreshWorkerUser(token), fetchAndMergeFromDrive(false)]);
-    } catch (err) {
-      recordSyncFailure(err, 'Google Sign-In failed.');
-    }
-  }, [fetchAndMergeFromDrive, recordSyncFailure, refreshWorkerUser]);
+      setSyncStatus('syncing');
+      try {
+        const { token, profile } = await signInWithGoogle(GOOGLE_CLIENT_ID);
+        const prep = profile.email
+          ? await prepareAuthenticatedWorkspace(profile.email)
+          : { email: '', localMatchesOwner: false };
+        setGoogleToken(token);
+        setSessionExpired(false);
+        setUserProfile(profile);
+        userProfileRef.current = profile;
+        startupSyncAttemptedRef.current = true;
+        await Promise.all([
+          refreshWorkerUser(token),
+          prep.email
+            ? fetchAndMergeFromDrive(false, {
+                targetEmail: prep.email,
+                forceCloudOnly: !prep.localMatchesOwner,
+              })
+            : Promise.resolve(),
+        ]);
+      } catch (err) {
+        recordSyncFailure(err, 'Google Sign-In failed.');
+      }
+    },
+    [fetchAndMergeFromDrive, prepareAuthenticatedWorkspace, recordSyncFailure, refreshWorkerUser]
+  );
 
   const handleReconnectGoogle = useCallback(async () => {
     await handleSignInGoogle({ reconsent: false });
   }, [handleSignInGoogle]);
 
   const handleSignOut = useCallback(async () => {
+    const signingOutEmail = normalizeAccountEmail(userProfileRef.current.email);
+    const signingOutScope = normalizeAccountScope(signingOutEmail);
+
+    // 0. Best-effort flush of any pending sync for Account A ONLY if token is valid & owner matches
+    if (
+      hasPendingSyncRef.current &&
+      hasHydratedCloudRef.current &&
+      signingOutEmail &&
+      workspaceOwnerRef.current === signingOutEmail &&
+      getSavedDriveToken()
+    ) {
+      if (pendingSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingSyncTimerRef.current);
+        pendingSyncTimerRef.current = null;
+      }
+      hasPendingSyncRef.current = false;
+      await Promise.race([
+        pushCurrentStateToDrive({ interactive: false }).catch(() => undefined),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+      ]);
+    }
+
     // 1. Immediately bump auth epoch so ANY in-flight /auth/refresh, /api/me, or Drive sync is ignored
     authEpochRef.current += 1;
     isSigningOutRef.current = true;
 
-    // 2. Cancel any pending debounced Drive sync timer
+    // 2. Cancel any pending debounced Drive sync timer and reset runtime Drive caches
     if (pendingSyncTimerRef.current !== null) {
       window.clearTimeout(pendingSyncTimerRef.current);
       pendingSyncTimerRef.current = null;
     }
     hasPendingSyncRef.current = false;
     hasHydratedCloudRef.current = false;
-    // CRITICAL: Keep startupSyncAttemptedRef TRUE so switching userProfile.mode never re-runs bootstrap
+    setSyncRevision(0);
     startupSyncAttemptedRef.current = true;
+    resetDriveSyncRuntimeState(signingOutScope);
 
     // 3. Immediately clear all in-memory user, auth, reconnect, and private chat/folder state
     clearDriveToken(false);
+    setLastSyncedHash(null, signingOutScope);
     setLastSyncedHash(null);
     setGuestModePersisted(false);
     setGuestOptIn(false);
@@ -938,39 +1373,114 @@ export function useAppState() {
     setWorkerUser(null);
     setUserKaggleStatus(null);
     setUserProfile({ mode: 'guest', name: 'Guest' });
+    userProfileRef.current = { mode: 'guest', name: 'Guest' };
     setSyncStatus('idle');
     setSyncError(null);
     setLastSyncedAt(null);
     setActiveChatId(null);
 
+    const freshByok: ByokSettings = {
+      ...DEFAULT_BYOK_SETTINGS,
+      keys: { ...DEFAULT_BYOK_SETTINGS.keys },
+      kaggleModels: [],
+    };
     isApplyingCloudStateRef.current = true;
     setChats([]);
     setFolders([]);
     setDeletedChatIds({});
     setDeletedFolderIds({});
+    setByokSettings(freshByok);
+    latestStateRef.current = {
+      chats: [],
+      folders: [],
+      byokSettings: freshByok,
+      deletedChatIds: {},
+      deletedFolderIds: {},
+    };
+    workspaceOwnerRef.current = null;
+    setActiveWorkspaceOwner(null);
     queueMicrotask(() => {
       isApplyingCloudStateRef.current = false;
     });
 
-    // Clear cached localStorage/IndexedDB workspace so Account A never lingers or bleeds into Account B
-    // (Account A's chats are safely backed up in Account A's Google Drive)
-    try {
-      localStorage.removeItem(USER_PROFILE_KEY);
-      localStorage.removeItem(LAST_SYNC_KEY);
-      localStorage.removeItem(DELETED_CHATS_KEY);
-      localStorage.removeItem(DELETED_FOLDERS_KEY);
-    } catch {
-      // Ignore storage errors
-    }
-    void Promise.all([saveChatsToDB([]), saveFoldersToDB([])]).catch(() => undefined);
+    // 4. Guaranteed local privacy wipe: purge Account A's scoped localStorage + IndexedDB + legacy DB
+    // (Account A's Google Drive backup remains completely intact)
+    wipeScopeLocalStorage(signingOutScope);
+    quarantineLegacyUnscopedStorage();
+    await Promise.all([
+      clearScopeDB(signingOutScope).catch(() => undefined),
+      clearLegacyUnscopedDB().catch(() => undefined),
+    ]);
 
-    // 4. Await server logout (deletes oauth_session:<id> + clears HttpOnly cookie, NEVER revokes Google grant)
+    // 5. Await server logout (deletes oauth_session:<id> + clears HttpOnly cookie, NEVER revokes Google grant)
     try {
       await logoutServerSession();
     } finally {
       isSigningOutRef.current = false;
     }
-  }, []);
+  }, [pushCurrentStateToDrive]);
+
+  const handleResetDriveBackup = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    const authenticatedEmail = normalizeAccountEmail(userProfileRef.current.email);
+    if (!authenticatedEmail) {
+      return { ok: false, message: 'Sign in with Google to reset your Drive backup.' };
+    }
+    const epoch = authEpochRef.current;
+    const targetScope = normalizeAccountScope(authenticatedEmail);
+
+    if (pendingSyncTimerRef.current !== null) {
+      window.clearTimeout(pendingSyncTimerRef.current);
+      pendingSyncTimerRef.current = null;
+    }
+    hasPendingSyncRef.current = false;
+
+    setSyncStatus('syncing');
+    setSyncError(null);
+    try {
+      // Wipe local in-memory + IndexedDB + tombstones for this account only
+      isApplyingCloudStateRef.current = true;
+      setChats([]);
+      setFolders([]);
+      setActiveChatId(null);
+      setDeletedChatIds({});
+      setDeletedFolderIds({});
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        chats: [],
+        folders: [],
+        deletedChatIds: {},
+        deletedFolderIds: {},
+      };
+      queueMicrotask(() => {
+        isApplyingCloudStateRef.current = false;
+      });
+
+      await clearScopeDB(targetScope);
+      const ts = await resetDriveBackupForAccount(GOOGLE_CLIENT_ID, authenticatedEmail, {
+        interactive: true,
+        authEpoch: epoch,
+        getCurrentAuthEpoch: () => authEpochRef.current,
+        isSigningOut: () => isSigningOutRef.current,
+      });
+
+      if (!isAuthEpochCurrent(epoch, authEpochRef.current, isSigningOutRef.current)) {
+        return { ok: false, message: 'Session changed during reset.' };
+      }
+      hasHydratedCloudRef.current = true;
+      setSyncRevision(0);
+      recordSyncSuccess(ts, targetScope);
+      return {
+        ok: true,
+        message: `Cleared all local chats and reset Google Drive backup for ${authenticatedEmail}.`,
+      };
+    } catch (err) {
+      recordSyncFailure(err, 'Failed to reset Google Drive backup.');
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to reset Google Drive backup.',
+      };
+    }
+  }, [recordSyncFailure, recordSyncSuccess]);
 
   const authSyncStatus: AuthSyncStatus = useMemo(
     () =>
@@ -1016,6 +1526,7 @@ export function useAppState() {
     folders,
     activeChat,
     activeChatId,
+    activeScope,
     setActiveChatId,
     googleToken,
     sessionExpired,
@@ -1050,6 +1561,7 @@ export function useAppState() {
     handleSignOut,
     handleSyncToDrive,
     handleRestoreFromDrive,
+    handleResetDriveBackup,
     exportLocalBackupPayload,
     importLocalBackupPayload,
     refreshWorkerUser,

@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { fetchByokKaggleModels } from '../services/ai';
+import { canConfirmDriveReset } from '../services/accountStorage';
 import { getAuthSyncBadge } from '../services/authSyncState';
 import { getStorageStats, type StorageStats } from '../services/db';
 import { getUserInitial, resolveAvatarUrl } from '../services/uiHelpers';
@@ -114,6 +115,8 @@ interface ProfileSettingsModalProps {
   onSyncDrive: () => void;
   onRestoreDrive: () => void;
   onClearChats: () => void;
+  onResetDriveBackup?: () => Promise<{ ok: boolean; message: string }>;
+  activeScope?: string;
   onExportJsonBackup: () => DriveBackupPayload;
   onImportJsonBackup: (payload: DriveBackupPayload) => void;
 }
@@ -143,6 +146,8 @@ export function ProfileSettingsModal({
   onSyncDrive,
   onRestoreDrive,
   onClearChats,
+  onResetDriveBackup,
+  activeScope,
   onExportJsonBackup,
   onImportJsonBackup,
 }: ProfileSettingsModalProps) {
@@ -167,6 +172,10 @@ export function ProfileSettingsModal({
   const [userActionBusy, setUserActionBusy] = useState(false);
 
   const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmDriveReset, setConfirmDriveReset] = useState(false);
+  const [driveResetText, setDriveResetText] = useState('');
+  const [driveResetBusy, setDriveResetBusy] = useState(false);
+  const [driveResetFeedback, setDriveResetFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -178,10 +187,13 @@ export function ProfileSettingsModal({
       setSavedBadge(false);
       setImgError(false);
       setImportStatus(null);
+      setConfirmDriveReset(false);
+      setDriveResetText('');
+      setDriveResetFeedback(null);
       setVoiceRegion(getVoiceById(ttsSettings.voiceId).region);
-      void getStorageStats().then(setStorageStats);
+      void getStorageStats(activeScope).then(setStorageStats);
     }
-  }, [isOpen, initialTab, settings, ttsSettings.voiceId]);
+  }, [isOpen, initialTab, settings, ttsSettings.voiceId, activeScope]);
 
   if (!isOpen) return null;
 
@@ -284,7 +296,7 @@ export function ProfileSettingsModal({
       }
       onImportJsonBackup(parsed);
       setImportStatus(`Imported ${parsed.chats.length} chat(s) and ${parsed.folders.length} folder(s).`);
-      void getStorageStats().then(setStorageStats);
+      void getStorageStats(activeScope).then(setStorageStats);
     } catch {
       setImportStatus('Could not parse JSON backup file.');
     }
@@ -1068,8 +1080,8 @@ export function ProfileSettingsModal({
                 <p className="text-xs text-[#0B57D0] dark:text-[#A8C7FA]">{importStatus}</p>
               )}
 
-              {/* Clear Chats */}
-              <div className="border-t border-[#E3E3E3] pt-3 dark:border-[#3C4043]">
+              {/* Clear Chats & Reset My Drive Backup */}
+              <div className="space-y-3 border-t border-[#E3E3E3] pt-3 dark:border-[#3C4043]">
                 {confirmClear ? (
                   <div className="flex items-center justify-between rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs">
                     <span className="text-rose-600 dark:text-rose-300">Delete all chats &amp; folders?</span>
@@ -1102,6 +1114,104 @@ export function ProfileSettingsModal({
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Clear all chats &amp; folders</span>
                   </button>
+                )}
+
+                {isGoogle && profile.email && onResetDriveBackup && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-3">
+                    {!confirmDriveReset ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                            Clear All Chats &amp; Reset My Drive Backup
+                          </div>
+                          <div className="text-[11px] text-[#5F6368] dark:text-[#9AA0A6]">
+                            Wipes local chats and resets Google Drive backup for{' '}
+                            <span className="font-mono font-medium">{profile.email}</span> only.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDriveReset(true);
+                            setDriveResetText('');
+                            setDriveResetFeedback(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Reset My Drive Backup</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 text-xs">
+                        <div className="font-medium text-rose-600 dark:text-rose-300">
+                          Type <code className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono">DELETE</code>{' '}
+                          to wipe chats and reset Google Drive backup for{' '}
+                          <span className="font-mono underline">{profile.email}</span> only:
+                        </div>
+                        <input
+                          type="text"
+                          value={driveResetText}
+                          onChange={(e) => setDriveResetText(e.target.value)}
+                          placeholder="Type DELETE to confirm"
+                          className="w-full rounded-lg border border-rose-500/40 bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-rose-500"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={driveResetBusy}
+                            onClick={() => {
+                              setConfirmDriveReset(false);
+                              setDriveResetText('');
+                            }}
+                            className="rounded-lg px-3 py-1.5 text-xs hover:bg-black/5 dark:hover:bg-white/5"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              driveResetBusy ||
+                              !canConfirmDriveReset({
+                                typedText: driveResetText,
+                                expectedEmail: profile.email,
+                                authenticatedEmail: profile.email,
+                              })
+                            }
+                            onClick={async () => {
+                              setDriveResetBusy(true);
+                              setDriveResetFeedback(null);
+                              try {
+                                const res = await onResetDriveBackup();
+                                setDriveResetFeedback(res);
+                                if (res.ok) {
+                                  setConfirmDriveReset(false);
+                                  setDriveResetText('');
+                                  void getStorageStats(activeScope).then(setStorageStats);
+                                }
+                              } finally {
+                                setDriveResetBusy(false);
+                              }
+                            }}
+                            className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
+                          >
+                            {driveResetBusy ? 'Resetting...' : `Wipe ${profile.email}`}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {driveResetFeedback && (
+                      <p
+                        className={`mt-2 rounded-lg px-2.5 py-1.5 text-[11px] ${
+                          driveResetFeedback.ok
+                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {driveResetFeedback.message}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
